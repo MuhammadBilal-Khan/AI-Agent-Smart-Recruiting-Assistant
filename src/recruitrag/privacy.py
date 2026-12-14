@@ -1,0 +1,61 @@
+"""Blind screening: pull out contact details, then redact identity signals.
+
+The scorer only ever sees the redacted text, so name, gender cues, contact
+details and links cannot influence a ranking. Contact info is kept separately
+so a recruiter can still reach out after shortlisting.
+"""
+
+from __future__ import annotations
+
+import re
+
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{8,}\d)(?!\w)")
+URL = re.compile(r"(?:https?://|www\.)\S+|(?:linkedin|github)\.com/\S+", re.I)
+PRONOUNS = re.compile(r"\b(he|him|his|she|her|hers|mr|mrs|ms|miss)\b\.?", re.I)
+# Fields that tend to carry protected attributes and are irrelevant to skills.
+SENSITIVE_LINE = re.compile(
+    r"^\s*(date of birth|dob|age|gender|sex|marital status|religion|nationality|father'?s name)\b.*$",
+    re.I | re.M,
+)
+
+
+def extract_contact(text: str) -> dict[str, str]:
+    contact: dict[str, str] = {}
+    m = EMAIL.search(text)
+    if m:
+        contact["email"] = m.group(0)
+    m = PHONE.search(text)
+    if m:
+        contact["phone"] = m.group(0).strip()
+    links = URL.findall(text)
+    if links:
+        contact["links"] = ", ".join(dict.fromkeys(l.rstrip(".,);") for l in links))
+    return contact
+
+
+def guess_name(text: str) -> str:
+    """The first short, non-contact line is almost always the name."""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if EMAIL.search(line) or URL.search(line) or any(ch.isdigit() for ch in line):
+            continue
+        if 1 <= len(line.split()) <= 5:
+            return line
+        break
+    return ""
+
+
+def redact(text: str, name: str = "") -> str:
+    out = SENSITIVE_LINE.sub("", text)
+    out = EMAIL.sub("[email]", out)
+    out = URL.sub("[link]", out)
+    out = PHONE.sub("[phone]", out)
+    if name:
+        for part in sorted({name, *name.split()}, key=len, reverse=True):
+            if len(part) > 1:  # case-sensitive so a name like "Will" does not wipe the word "will"
+                out = re.sub(rf"\b{re.escape(part)}\b", "[name]", out)
+    out = PRONOUNS.sub("[they]", out)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()

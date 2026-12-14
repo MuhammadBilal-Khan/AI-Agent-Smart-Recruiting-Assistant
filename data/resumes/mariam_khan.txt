@@ -1,0 +1,20 @@
+Mariam Khan
+mariam.k@example.com · +92 321 7778899
+github.com/mariam-demo
+
+SUMMARY
+Fresh graduate with solid fundamentals in Python and NLP, building my first agents. She learns quickly.
+
+PROJECTS
+Research Assistant Agent  2025
+- Agent that reads PDFs and answers questions, using LangChain, OpenAI API and a Chroma vector database for retrieval.
+- Added tool calling for web search and a calculator; Python, Git and GitHub.
+
+Sentiment Classifier  2024
+- Fine-tuned a Hugging Face transformer for NLP sentiment analysis; evaluated with F1 score.
+
+SKILLS
+Python, NLP, LangChain, OpenAI API, RAG, Chroma, Hugging Face, Git, GitHub, tool calling, prompt engineering
+
+EDUCATION
+B.S. Artificial Intelligence, 2021 – 2025, LUMS

@@ -1,0 +1,25 @@
+Aisha Rahman
+aisha.rahman@example.com · +92 300 1112233 · Lahore, Pakistan
+github.com/aisha-demo
+Gender: Female
+Date of Birth: 01 Jan 2002
+
+SUMMARY
+Final-year Computer Science student focused on LLM applications and agents. She builds retrieval pipelines and ships them as APIs.
+
+EXPERIENCE
+AI Engineer Intern — Nexa Labs, Remote  Jun 2025 – Present
+- Built a RAG pipeline in Python using OpenAI embeddings and FAISS to answer questions over client PDFs.
+- Implemented tool calling so the agent can query a SQL database and a REST API, orchestrated with LangGraph.
+- Exposed the service with FastAPI, containerised it with Docker and added pytest unit tests in GitHub Actions CI.
+- Wrote prompt templates and a small evaluation set to track answer accuracy.
+
+PROJECTS
+Support Copilot  2025
+- Agentic assistant with function calling on the OpenAI API and Claude; Python, LangChain, Chroma.
+
+SKILLS
+Python, FastAPI, RAG, embeddings, vector databases, OpenAI API, Claude, LangGraph, LangChain, Docker, Git, GitHub, pytest
+
+EDUCATION
+B.S. Computer Science, 2022 – 2026 (Expected), FAST University

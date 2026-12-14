@@ -1,0 +1,24 @@
+Zainab Ali
+zainab.ali@example.com · +92 333 9988776 · Islamabad
+github.com/zainab-demo
+
+SUMMARY
+Backend engineer moving into AI. Experienced with APIs and cloud, learning LLMs.
+
+EXPERIENCE
+Backend Developer — Cloudify  Jan 2023 – Present
+- Designed REST APIs in Python with FastAPI and Django serving 50k requests per day.
+- Deployed services on AWS with Docker and Kubernetes; automated releases with GitHub Actions CI/CD.
+- Wrote unit tests with pytest and maintained code review standards across a team of six.
+Junior Developer — WebHouse  Jun 2021 – Dec 2022
+- Built internal tools in Python and JavaScript, with PostgreSQL.
+
+PROJECTS
+Document Search  2025
+- Semantic search over notes using sentence-transformers embeddings and pgvector; a first RAG prototype.
+
+SKILLS
+Python, FastAPI, Django, Docker, Kubernetes, AWS, Git, GitHub, pytest, SQL, embeddings, pgvector
+
+EDUCATION
+B.S. Software Engineering, 2017 – 2021, COMSATS

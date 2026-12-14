@@ -1,0 +1,16 @@
+Hamza Tariq
+hamza.t@example.com · +92 312 4445566
+
+SUMMARY
+Frontend developer interested in web design.
+
+EXPERIENCE
+Frontend Developer — PixelCraft  Mar 2022 – Present
+- Built responsive websites in React, JavaScript and TypeScript with HTML and CSS.
+- Collaborated with designers on UI components and Agile sprints.
+
+SKILLS
+JavaScript, TypeScript, React, HTML, CSS, Git
+
+EDUCATION
+B.S. Computer Science, 2018 – 2022, Punjab University

@@ -1,0 +1,18 @@
+AI Engineer – Agents & RAG (Intern / Junior)
+
+About the role
+We build AI agents for client workflows. You will work on retrieval, tool calling and real client projects, with code reviews and mentoring.
+
+Requirements:
+- Strong Python skills
+- Experience building RAG pipelines with embeddings and a vector database
+- Hands-on experience with LLM APIs such as the OpenAI API or Claude
+- Understanding of AI agents and tool calling (function calling)
+- Experience integrating models through REST APIs, for example with FastAPI
+- Comfortable with Git and GitHub
+
+Nice to have:
+- Experience with LangGraph or LangChain
+- Docker and basic cloud deployment
+- Unit testing with pytest
+- Prompt engineering and evaluation of LLM outputs

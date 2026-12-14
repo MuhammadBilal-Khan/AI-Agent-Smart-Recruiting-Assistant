@@ -1,0 +1,21 @@
+Omar Siddiqui
+omar.s@example.com · +92 301 5556677
+linkedin.com/in/omar-demo
+
+SUMMARY
+Graduate with a strong machine learning background, new to LLM tooling.
+
+EXPERIENCE
+Machine Learning Intern — DataWorks  Jul 2024 – Dec 2024
+- Trained scikit-learn and TensorFlow models for customer churn, including feature engineering and model evaluation with cross-validation.
+- Built data pipelines with pandas and SQL.
+
+PROJECTS
+Chatbot with OpenAI API  2025
+- Simple chatbot that calls the OpenAI API with prompt engineering. No retrieval yet.
+
+SKILLS
+Python, scikit-learn, TensorFlow, pandas, NumPy, SQL, Git, OpenAI API, prompt engineering
+
+EDUCATION
+B.S. Artificial Intelligence, 2020 – 2024, NUST
