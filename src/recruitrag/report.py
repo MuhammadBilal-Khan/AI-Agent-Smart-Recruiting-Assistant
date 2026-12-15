@@ -27,7 +27,13 @@ def rows(result: ScreeningResult, include_contact: bool = False) -> list[dict]:
             "summary": s.summary,
         }
         if include_contact:
-            row.update({"email": c.contact.get("email", ""), "phone": c.contact.get("phone", "")})
+            row.update(
+                {
+                    "name": c.contact.get("name", ""),
+                    "email": c.contact.get("email", ""),
+                    "phone": c.contact.get("phone", ""),
+                }
+            )
         out.append(row)
     return out
 

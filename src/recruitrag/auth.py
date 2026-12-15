@@ -1,0 +1,140 @@
+"""OIDC access-token validation and recruiter role checks."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+
+import jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jwt import PyJWKClient
+from jwt.exceptions import PyJWKClientError, PyJWTError
+
+
+_BEARER = HTTPBearer(auto_error=False)
+
+
+@dataclass(frozen=True)
+class Principal:
+    subject: str
+    roles: frozenset[str]
+    email: str | None = None
+
+
+def _csv_setting(name: str) -> set[str]:
+    return {value.strip().lower() for value in os.getenv(name, "").split(",") if value.strip()}
+
+
+def validate_auth_configuration() -> None:
+    environment = os.getenv("RECRUITRAG_ENV", "development").lower()
+    mode = os.getenv("RECRUITRAG_AUTH_MODE", "disabled").lower()
+    if environment not in {"development", "test"} and mode != "oidc":
+        raise RuntimeError("OIDC authentication (RECRUITRAG_AUTH_MODE=oidc) is required outside development.")
+    if mode == "oidc":
+        required = ("OIDC_ISSUER_URL", "OIDC_AUDIENCE", "OIDC_JWKS_URL")
+        missing = [name for name in required if not os.getenv(name)]
+        if missing:
+            raise RuntimeError(f"Missing OIDC configuration: {', '.join(missing)}")
+    if environment not in {"development", "test"}:
+        if not (_csv_setting("OIDC_ALLOWED_EMAIL_DOMAINS") or _csv_setting("OIDC_REQUIRED_GROUPS")):
+            raise RuntimeError("OIDC requires OIDC_ALLOWED_EMAIL_DOMAINS or OIDC_REQUIRED_GROUPS outside development.")
+        encryption_key = os.getenv("DATA_ENCRYPTION_KEY")
+        if not encryption_key:
+            raise RuntimeError("DATA_ENCRYPTION_KEY is required outside development.")
+        from cryptography.fernet import Fernet
+
+        try:
+            Fernet(encryption_key.encode("ascii"))
+        except (ValueError, UnicodeEncodeError) as error:
+            raise RuntimeError("DATA_ENCRYPTION_KEY must be a valid Fernet key.") from error
+
+
+@lru_cache(maxsize=4)
+def _jwks_client(url: str) -> PyJWKClient:
+    return PyJWKClient(url, cache_keys=True, timeout=5)
+
+
+def current_principal(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_BEARER),
+) -> Principal:
+    environment = os.getenv("RECRUITRAG_ENV", "development").lower()
+    mode = os.getenv("RECRUITRAG_AUTH_MODE", "disabled").lower()
+    if mode == "disabled" and environment in {"development", "test"}:
+        return Principal("local-development", frozenset({"admin", "recruiter", "viewer"}))
+    if mode != "oidc":
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication is not configured.")
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "A valid OIDC bearer token is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    issuer = os.environ["OIDC_ISSUER_URL"]
+    audience = os.environ["OIDC_AUDIENCE"]
+    try:
+        signing_key = _jwks_client(os.environ["OIDC_JWKS_URL"]).get_signing_key_from_jwt(credentials.credentials)
+        claims = jwt.decode(
+            credentials.credentials,
+            signing_key.key,
+            algorithms=["RS256", "ES256"],
+            audience=audience,
+            issuer=issuer,
+            options={"require": ["exp", "iat", "sub"]},
+            leeway=30,
+        )
+    except (PyJWTError, PyJWKClientError, OSError, ValueError) as error:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "The OIDC token could not be verified.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from error
+
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "The OIDC token has no subject.")
+
+    role_claim = os.getenv("OIDC_ROLE_CLAIM", "roles")
+    raw_roles = claims.get(role_claim, [])
+    if isinstance(raw_roles, str):
+        roles = {value.strip().lower() for value in raw_roles.split(",") if value.strip()}
+    elif isinstance(raw_roles, list):
+        roles = {value.lower() for value in raw_roles if isinstance(value, str)}
+    else:
+        roles = set()
+
+    required_groups = _csv_setting("OIDC_REQUIRED_GROUPS")
+    raw_groups = claims.get(os.getenv("OIDC_GROUP_CLAIM", "groups"), [])
+    groups = {value.lower() for value in raw_groups if isinstance(value, str)} if isinstance(raw_groups, list) else set()
+    if required_groups and not required_groups.intersection(groups):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your account is not in an authorized organization group.")
+
+    allowed_domains = _csv_setting("OIDC_ALLOWED_EMAIL_DOMAINS")
+    email = claims.get("email")
+    if allowed_domains:
+        domain = email.rsplit("@", 1)[-1].lower() if isinstance(email, str) and "@" in email else ""
+        if domain not in allowed_domains or claims.get("email_verified") is not True:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "A verified organization email is required.")
+    if not roles.intersection({"recruiter", "admin", "viewer"}):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "The OIDC token does not grant an application role.")
+    return Principal(subject, frozenset(roles), email if isinstance(email, str) else None)
+
+
+def require_recruiter(principal: Principal = Depends(current_principal)) -> Principal:
+    if not principal.roles.intersection({"recruiter", "admin"}):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Recruiter access is required.")
+    return principal
+
+
+def require_viewer(principal: Principal = Depends(current_principal)) -> Principal:
+    if not principal.roles.intersection({"viewer", "recruiter", "admin"}):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Organization access is required.")
+    return principal
+
+
+def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
+    if "admin" not in principal.roles:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Administrator access is required.")
+    return principal

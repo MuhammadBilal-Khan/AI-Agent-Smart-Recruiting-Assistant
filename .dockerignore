@@ -1,0 +1,12 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.streamlit/secrets.toml
+.env
+*.db
+*.py[cod]
+Untitled-1.ipynb

@@ -8,4 +8,6 @@ venv/
 build/
 dist/
 out/
+*.db
+.streamlit/secrets.toml
 .DS_Store

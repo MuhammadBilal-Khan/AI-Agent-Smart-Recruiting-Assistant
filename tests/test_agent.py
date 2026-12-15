@@ -6,19 +6,22 @@ from recruitrag.embeddings import OpenAIEmbedder
 from recruitrag.llm import LLM
 
 
-def test_offline_questions(result):
+def test_offline_questions(result, candidate_for):
     ag = RecruiterAgent(result)
-    assert ag.ask("top 2").startswith("1. aisha_rahman")
-    assert "Higher score: aisha_rahman" in ag.ask("compare aisha_rahman and zainab_ali")
-    assert ag.ask("who has langgraph") == "Mention of langgraph: aisha_rahman"
-    assert "[Name]" in ag.ask("draft email to mariam_khan")
+    aisha = candidate_for(result, "aisha_rahman")
+    zainab = candidate_for(result, "zainab_ali")
+    mariam = candidate_for(result, "mariam_khan")
+    assert ag.ask("top 2").startswith(f"1. {aisha}")
+    assert f"Higher score: {aisha}" in ag.ask(f"compare {aisha} and {zainab}")
+    assert ag.ask("who has langgraph") == f"Mention of langgraph: {aisha}"
+    assert "[Name]" in ag.ask(f"draft email to {mariam}")
     assert "Try:" in ag.ask("blah")
 
 
-def test_tools_return_no_pii(result):
+def test_tools_return_no_pii(result, candidate_for):
     ag = RecruiterAgent(result)
-    blob = json.dumps([ag.get_candidate("aisha_rahman"), ag.search_evidence("python"), ag.list_candidates()])
-    assert "@example.com" not in blob and "+92" not in blob
+    blob = json.dumps([ag.get_candidate(candidate_for(result, "aisha_rahman")), ag.search_evidence("python"), ag.list_candidates()])
+    assert "@example.com" not in blob and "+92" not in blob and "Aisha Rahman" not in blob
 
 
 def test_unknown_candidate_and_bad_args(result):
@@ -32,14 +35,15 @@ def test_unknown_candidate_and_bad_args(result):
 class FakeChat:
     """Scripted OpenAI client: first asks for a tool, then answers using its result."""
 
-    def __init__(self):
+    def __init__(self, candidate_id="candidate_test"):
         self.calls = []
+        self.candidate_id = candidate_id
         self.chat = NS(completions=NS(create=self._create))
 
     def _create(self, **kw):
         self.calls.append(kw)
         if not any(m["role"] == "tool" for m in kw["messages"]):
-            call = NS(id="c1", function=NS(name="get_candidate", arguments=json.dumps({"candidate_id": "aisha_rahman"})))
+            call = NS(id="c1", function=NS(name="get_candidate", arguments=json.dumps({"candidate_id": self.candidate_id})))
             msg = NS(content=None, tool_calls=[call])
         else:
             tool = next(m for m in kw["messages"] if m["role"] == "tool")
@@ -47,8 +51,9 @@ class FakeChat:
         return NS(choices=[NS(message=msg)])
 
 
-def test_llm_tool_calling_loop(result):
-    fake = FakeChat()
+def test_llm_tool_calling_loop(result, candidate_for):
+    fake_candidate = candidate_for(result, "aisha_rahman")
+    fake = FakeChat(candidate_id=fake_candidate)
     ag = RecruiterAgent(result, llm=LLM(client=fake, model="test"))
     assert ag.ask("How good is Aisha?") == "Tool said tier=Strong"
     assert len(fake.calls) == 2 and "tools" in fake.calls[0]

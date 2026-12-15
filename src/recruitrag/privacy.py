@@ -7,7 +7,10 @@ so a recruiter can still reach out after shortlisting.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+from typing import Any
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{8,}\d)(?!\w)")
@@ -22,6 +25,9 @@ SENSITIVE_LINE = re.compile(
 
 def extract_contact(text: str) -> dict[str, str]:
     contact: dict[str, str] = {}
+    name = guess_name(text)
+    if name:
+        contact["name"] = name
     m = EMAIL.search(text)
     if m:
         contact["email"] = m.group(0)
@@ -59,3 +65,39 @@ def redact(text: str, name: str = "") -> str:
                 out = re.sub(rf"\b{re.escape(part)}\b", "[name]", out)
     out = PRONOUNS.sub("[they]", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def protect_payload(payload: dict[str, Any], key: str | None = None) -> str:
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encryption_key = key or os.getenv("DATA_ENCRYPTION_KEY")
+    if encryption_key:
+        from cryptography.fernet import Fernet
+
+        return Fernet(encryption_key.encode("ascii")).encrypt(serialized).decode("ascii")
+    if os.getenv("RECRUITRAG_ENV", "development").lower() in {"development", "test"}:
+        return "dev:" + serialized.decode("utf-8")
+    raise RuntimeError("DATA_ENCRYPTION_KEY is required outside development.")
+
+
+def unprotect_payload(ciphertext: str, key: str | None = None) -> dict[str, Any]:
+    if ciphertext.startswith("dev:"):
+        if os.getenv("RECRUITRAG_ENV", "development").lower() not in {"development", "test"}:
+            raise ValueError("Unencrypted development records cannot be read outside development.")
+        serialized = ciphertext[4:].encode("utf-8")
+    else:
+        encryption_key = key or os.getenv("DATA_ENCRYPTION_KEY")
+        if not encryption_key:
+            raise RuntimeError("DATA_ENCRYPTION_KEY is required to read saved screening data.")
+        from cryptography.fernet import Fernet, InvalidToken
+
+        try:
+            serialized = Fernet(encryption_key.encode("ascii")).decrypt(ciphertext.encode("ascii"))
+        except (InvalidToken, ValueError, UnicodeEncodeError) as error:
+            raise ValueError("Saved screening data could not be decrypted; verify the configured key.") from error
+    try:
+        decoded = json.loads(serialized)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Saved screening data has an invalid format.") from error
+    if not isinstance(decoded, dict):
+        raise ValueError("Saved screening data has an invalid format.")
+    return decoded

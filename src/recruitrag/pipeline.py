@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 
 from .embeddings import Embedder, get_embedder
@@ -59,6 +60,8 @@ def screen(
     llm=None,
     blind: bool = True,
     embedder: Embedder | None = None,
+    requirements_override: list[Requirement] | None = None,
+    min_years_override: float | None = None,
 ) -> ScreeningResult:
     """Rank ``resumes`` ({id: text}) against ``jd_text``.
 
@@ -68,23 +71,38 @@ def screen(
     if not resumes:
         raise ValueError("No resumes to screen.")
     title, reqs, min_years = parse_jd(jd_text)
-    if llm is not None:
+    if requirements_override is not None:
+        reqs = requirements_override
+    elif llm is not None:
         reqs = refine_with_llm(jd_text, reqs, llm)
+    if min_years_override is not None:
+        min_years = min_years_override
     if not reqs:
         raise ValueError("Could not find any requirements in the job description. Add bullet points under a 'Requirements' heading.")
 
-    candidates = {cid: build_candidate(cid, raw, blind) for cid, raw in resumes.items()}
+    candidates: dict[str, Candidate] = {}
+    source_documents = sorted(resumes.items(), key=lambda item: item[0].casefold()) if blind else resumes.items()
+    for source_id, raw in source_documents:
+        candidate_id = f"candidate_{uuid.uuid4().hex[:8]}" if blind else source_id
+        while candidate_id in candidates:
+            candidate_id = f"candidate_{uuid.uuid4().hex[:8]}"
+        candidate = build_candidate(candidate_id, raw, blind)
+        if blind:
+            candidate.contact["source_file"] = source_id
+        candidates[candidate_id] = candidate
     embedder = embedder or get_embedder(backend)
     index = VectorIndex(embedder)
     index.build({cid: c.text for cid, c in candidates.items()}, extra_corpus=[jd_text] + [r.text for r in reqs])
 
     scores = [score_candidate(c, reqs, index, jd_text, min_years) for c in candidates.values()]
     scores.sort(key=lambda s: (-s.total, s.candidate_id))
+    for candidate in candidates.values():
+        candidate.raw_text = ""
 
     notes = []
     if embedder.name == "tfidf":
         notes.append("Scored with the offline TF-IDF backend. Set OPENAI_API_KEY for semantic embeddings.")
     if blind:
-        notes.append("Blind screening on: names, contact details, links and gender cues were redacted before scoring.")
+        notes.append("Blind screening on: candidate IDs are anonymous and names, contact details, links and gender cues were redacted before scoring.")
     notes.append("Scores rank candidates for human review; they are not a hiring decision.")
     return ScreeningResult(title, jd_text, reqs, min_years, candidates, scores, index, embedder.name, blind, notes)

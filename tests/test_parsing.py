@@ -1,6 +1,6 @@
 import pytest
 
-from recruitrag.parsing import clean_text, load_folder, read_bytes, read_file
+from recruitrag.parsing import MAX_UPLOAD_BYTES, clean_text, load_folder, read_bytes, read_file
 
 
 def test_txt_and_clean(tmp_path):
@@ -39,3 +39,12 @@ def test_unsupported_and_folder(tmp_path):
     with pytest.raises(ValueError):
         read_file(tmp_path / "x.exe")
     assert load_folder(tmp_path) == {"ok": "hello"}
+
+
+def test_uploaded_files_are_bounded_and_invalid_documents_are_reported():
+    with pytest.raises(ValueError, match="empty"):
+        read_bytes("empty.txt", b"")
+    with pytest.raises(ValueError, match="10 MB"):
+        read_bytes("large.txt", b"x" * (MAX_UPLOAD_BYTES + 1))
+    with pytest.raises(ValueError, match="valid DOCX"):
+        read_bytes("broken.docx", b"not a zip archive")
