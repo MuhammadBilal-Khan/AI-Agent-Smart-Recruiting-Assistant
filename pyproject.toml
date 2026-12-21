@@ -28,6 +28,7 @@ all = ["recruitrag[openai,api,ui,dev,postgres]"]
 
 [project.scripts]
 recruitrag = "recruitrag.cli:main"
+recruitrag-admin = "recruitrag.admin:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

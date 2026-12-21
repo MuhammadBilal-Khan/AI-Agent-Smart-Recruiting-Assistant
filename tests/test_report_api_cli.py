@@ -3,7 +3,8 @@ import json
 
 from fastapi.testclient import TestClient
 
-from recruitrag.api import create_app
+from recruitrag.api import create_app, current_principal
+from recruitrag.auth import Principal
 from recruitrag.cli import main
 from recruitrag.report import to_csv, to_html, to_json, to_markdown
 from recruitrag.storage import RunStore
@@ -44,6 +45,53 @@ def test_api(jd_text, resumes, monkeypatch):
     api_app = create_app(store)
     client = TestClient(api_app)
     assert client.get("/health").json()["status"] == "ok"
+    requisition_response = client.post(
+        "/requisitions",
+        json={"title": "Senior AI Engineer", "department": "Engineering", "location": "London"},
+    )
+    assert requisition_response.status_code == 201
+    requisition = requisition_response.json()
+    assert requisition["status"] == "draft"
+    assert client.get("/requisitions").json()[0]["requisition_id"] == requisition["requisition_id"]
+    assert client.get(f"/requisitions/{requisition['requisition_id']}").json()["title"] == "Senior AI Engineer"
+    assert client.post("/requisitions", json={"title": "  "}).status_code == 422
+    submitted = client.post(f"/requisitions/{requisition['requisition_id']}/submit")
+    assert submitted.status_code == 200 and submitted.json()["status"] == "pending"
+    approval_id = submitted.json()["approval_id"]
+    assert client.get(f"/requisitions/{requisition['requisition_id']}/approvals").json()[0]["approval_id"] == approval_id
+    self_approval = client.post(
+        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+    )
+    assert self_approval.status_code == 403
+    assert store.get_requisition(requisition["requisition_id"], "local-development")["status"] == "pending_approval"
+
+    store.grant_membership(
+        issuer="local",
+        subject="independent-approver",
+        email=None,
+        tenant_id=store.organization_id,
+        role="admin",
+    )
+    api_app.dependency_overrides[current_principal] = lambda: Principal(
+        "independent-approver", frozenset(), issuer="local"
+    )
+    missing_rejection_reason = client.post(
+        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
+        json={"decision": "rejected"},
+    )
+    assert missing_rejection_reason.status_code == 422
+    approved = client.post(
+        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
+        json={"decision": "approved", "reason": "Budget and role scope approved."},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["requisition"]["status"] == "approved"
+    assert client.post(
+        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
+        json={"decision": "rejected", "reason": "Too late."},
+    ).status_code == 409
+    api_app.dependency_overrides.clear()
     files = [("resumes", (f"{k}.txt", v.encode(), "text/plain")) for k, v in resumes.items()]
     r = client.post("/screen", data={"job_description": jd_text, "offline": "true"}, files=files)
     assert r.status_code == 200
@@ -57,6 +105,33 @@ def test_api(jd_text, resumes, monkeypatch):
     assert client.post("/chat", json={"session_id": "nope", "question": "x"}).status_code == 404
     assert client.get("/runs").json()[0]["run_id"] == body["session_id"]
     assert client.get(f"/runs/{body['session_id']}").json()["job_title"]
+
+    # A valid identity can select only tenants with an active membership, and
+    # a viewer membership cannot see another tenant's screening run.
+    store.create_tenant("other", "other-org", "Other Organization")
+    store.grant_membership(
+        issuer="local",
+        subject="local-development",
+        email=None,
+        tenant_id="other",
+        role="viewer",
+    )
+    other_tenant = {"X-Tenant-ID": "other"}
+    assert client.get("/runs", headers=other_tenant).json() == []
+    assert client.get(f"/runs/{body['session_id']}", headers=other_tenant).status_code == 404
+    assert client.get("/requisitions", headers=other_tenant).json() == []
+    assert client.get(f"/requisitions/{requisition['requisition_id']}", headers=other_tenant).status_code == 404
+    assert client.get(f"/requisitions/{requisition['requisition_id']}/approvals", headers=other_tenant).status_code == 404
+    denied_screen = client.post(
+        "/screen",
+        headers=other_tenant,
+        data={"job_description": "Role\nRequirements:\n- Python"},
+        files=[("resumes", ("resume.txt", b"Python", "text/plain"))],
+    )
+    assert denied_screen.status_code == 403
+    assert client.post("/requisitions", headers=other_tenant, json={"title": "Forbidden role"}).status_code == 403
+    assert client.get("/runs", headers={"X-Tenant-ID": "not-a-member"}).status_code == 403
+
     stored = store.get_run(body["session_id"], "local-development")
     assert stored is not None
     assert "Aisha Rahman" not in stored["payload_encrypted"]

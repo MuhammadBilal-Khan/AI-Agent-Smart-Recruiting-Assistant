@@ -4,9 +4,10 @@ services:
     environment:
       POSTGRES_DB: recruitrag
       POSTGRES_USER: recruitrag
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}
     volumes:
       - recruitrag-postgres:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U recruitrag -d recruitrag"]
       interval: 5s
@@ -14,17 +15,30 @@ services:
       retries: 20
     restart: unless-stopped
 
+  migrate:
+    build: .
+    environment:
+      RECRUITRAG_ENV: production
+      MIGRATION_DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build: .
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/recruitrag
-    command: ["sh", "-c", "alembic upgrade head && uvicorn recruitrag.api:app --host 0.0.0.0 --port 8000"]
+      DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+    command: ["uvicorn", "recruitrag.api:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 10s
@@ -34,20 +48,44 @@ services:
 
   retention:
     build: .
-    env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/recruitrag
+      RECRUITRAG_ENV: production
+      RETENTION_DATABASE_URL: postgresql+psycopg://recruitrag_retention:${POSTGRES_RETENTION_PASSWORD:?Set POSTGRES_RETENTION_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+      RETENTION_SWEEP_SECONDS: ${RETENTION_SWEEP_SECONDS:-3600}
     command: ["python", "-m", "recruitrag.retention"]
     depends_on:
-      api:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+
+  worker:
+    build: .
+    profiles: ["worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+    command: ["python", "-m", "recruitrag.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  admin:
+    build: .
+    profiles: ["admin"]
+    env_file: .env
+    environment:
+      PROVISIONING_DATABASE_URL: postgresql+psycopg://recruitrag_provisioner:${POSTGRES_PROVISIONING_PASSWORD:?Set POSTGRES_PROVISIONING_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+    entrypoint: ["recruitrag-admin"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   web:
     build: .
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/recruitrag
+      DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
     command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--server.headless", "true"]
     ports:
       - "127.0.0.1:8501:8501"
@@ -61,6 +99,23 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
+
+  workspace:
+    build:
+      context: ./web
+      args:
+        RECRUITING_API_URL: http://api:8000
+        NEXT_PUBLIC_WORKOS_REDIRECT_URI: ${NEXT_PUBLIC_WORKOS_REDIRECT_URI:?Set NEXT_PUBLIC_WORKOS_REDIRECT_URI in .env}
+    profiles: ["workspace"]
+    env_file: .env
+    environment:
+      RECRUITING_API_URL: http://api:8000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 import jwt
@@ -21,6 +21,10 @@ class Principal:
     subject: str
     roles: frozenset[str]
     email: str | None = None
+    email_verified: bool = field(default=False, compare=False)
+    issuer: str | None = field(default=None, compare=False)
+    tenant_id: str | None = field(default=None, compare=False)
+    user_id: str | None = field(default=None, compare=False)
 
 
 def _csv_setting(name: str) -> set[str]:
@@ -33,13 +37,13 @@ def validate_auth_configuration() -> None:
     if environment not in {"development", "test"} and mode != "oidc":
         raise RuntimeError("OIDC authentication (RECRUITRAG_AUTH_MODE=oidc) is required outside development.")
     if mode == "oidc":
-        required = ("OIDC_ISSUER_URL", "OIDC_AUDIENCE", "OIDC_JWKS_URL")
+        required = ("OIDC_ISSUER_URL", "OIDC_JWKS_URL")
         missing = [name for name in required if not os.getenv(name)]
+        if not os.getenv("OIDC_AUDIENCE") and not os.getenv("OIDC_CLIENT_ID"):
+            missing.append("OIDC_AUDIENCE or OIDC_CLIENT_ID")
         if missing:
             raise RuntimeError(f"Missing OIDC configuration: {', '.join(missing)}")
     if environment not in {"development", "test"}:
-        if not (_csv_setting("OIDC_ALLOWED_EMAIL_DOMAINS") or _csv_setting("OIDC_REQUIRED_GROUPS")):
-            raise RuntimeError("OIDC requires OIDC_ALLOWED_EMAIL_DOMAINS or OIDC_REQUIRED_GROUPS outside development.")
         encryption_key = os.getenv("DATA_ENCRYPTION_KEY")
         if not encryption_key:
             raise RuntimeError("DATA_ENCRYPTION_KEY is required outside development.")
@@ -62,7 +66,7 @@ def current_principal(
     environment = os.getenv("RECRUITRAG_ENV", "development").lower()
     mode = os.getenv("RECRUITRAG_AUTH_MODE", "disabled").lower()
     if mode == "disabled" and environment in {"development", "test"}:
-        return Principal("local-development", frozenset({"admin", "recruiter", "viewer"}))
+        return Principal("local-development", frozenset({"admin", "recruiter", "viewer"}), issuer="local")
     if mode != "oidc":
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication is not configured.")
     if credentials is None or credentials.scheme.lower() != "bearer":
@@ -73,16 +77,17 @@ def current_principal(
         )
 
     issuer = os.environ["OIDC_ISSUER_URL"]
-    audience = os.environ["OIDC_AUDIENCE"]
+    audience = os.getenv("OIDC_AUDIENCE")
+    client_id = os.getenv("OIDC_CLIENT_ID")
     try:
         signing_key = _jwks_client(os.environ["OIDC_JWKS_URL"]).get_signing_key_from_jwt(credentials.credentials)
         claims = jwt.decode(
             credentials.credentials,
             signing_key.key,
             algorithms=["RS256", "ES256"],
-            audience=audience,
+            audience=audience or None,
             issuer=issuer,
-            options={"require": ["exp", "iat", "sub"]},
+            options={"require": ["exp", "iat", "sub"], "verify_aud": bool(audience)},
             leeway=30,
         )
     except (PyJWTError, PyJWKClientError, OSError, ValueError) as error:
@@ -91,6 +96,13 @@ def current_principal(
             "The OIDC token could not be verified.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from error
+
+    if client_id and claims.get("client_id") != client_id:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "The OIDC token was issued to a different application.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     subject = claims.get("sub")
     if not isinstance(subject, str) or not subject:
@@ -117,9 +129,15 @@ def current_principal(
         domain = email.rsplit("@", 1)[-1].lower() if isinstance(email, str) and "@" in email else ""
         if domain not in allowed_domains or claims.get("email_verified") is not True:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "A verified organization email is required.")
-    if not roles.intersection({"recruiter", "admin", "viewer"}):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "The OIDC token does not grant an application role.")
-    return Principal(subject, frozenset(roles), email if isinstance(email, str) else None)
+    # API permissions are resolved from the application's tenant membership, not
+    # from a role claim that may be stale or shared across organizations.
+    return Principal(
+        subject,
+        frozenset(roles),
+        email if isinstance(email, str) else None,
+        email_verified=claims.get("email_verified") is True,
+        issuer=issuer,
+    )
 
 
 def require_recruiter(principal: Principal = Depends(current_principal)) -> Principal:

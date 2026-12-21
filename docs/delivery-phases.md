@@ -1,0 +1,24 @@
+# Delivery phases
+
+Deliver one phase at a time. A phase is complete only when all its stated outcomes and verification criteria are met; partial foundations do not count as completion. See the [project inventory](project-inventory.md) for the evidence snapshot and current gaps.
+
+| Phase | Deliverable | Current status |
+|---|---|---|
+| 1 | Current project inventory and architecture | **Complete.** Existing features, architecture, verification limits, and gaps are documented in the project inventory. |
+| 2 | Organization onboarding and identity | **Implementation complete; verification pending.** WorkOS AuthKit entry, verified-email workspace creation, tenant selection, server-side API proxy, invitations, and member administration are implemented. A real WorkOS login/callback and verified-email invitation journey still need configured credentials. |
+| 3 | Jobs, candidate CRM, and careers portal | **Complete.** Approved requisitions can be published; public listings and applications work; candidate identity and resume data are protected; duplicates return the original application; recruiters can review candidate profiles and application history. Browser checks verified first-time and duplicate submissions. |
+| 4 | Configurable pipelines | **Partial foundations.** Versioned ordered stages and stage changes exist. Organization workflow configuration, transition rules, and complete trigger/approval behavior remain. |
+| 5 | AI document processing | **Partial foundations.** Parsing, skill extraction, screening, and evidence retrieval exist. Source-linked structured outputs, reviewed quality/fairness evaluation, and correction workflows remain. |
+| 6 | Workflow automation | **Partial foundations.** Database-backed reminder jobs, retries, leases, and manual retry exist. Durable workflow orchestration, organization-configured rules, exceptions, and recovery/idempotency verification remain. |
+| 7 | Interviews, communications, and offers | **Partial foundations.** Interviews, scorecards, offers, and task records exist. Live scheduling, communications, complete approval flows, and reliable handoff remain. |
+| 8 | ATS and calendar integrations | **Partial foundations.** Application import/export and calendar file download exist. Live provider sync, reconciliation, and connector lifecycle remain. |
+| 9 | Billing and customer administration | **Not started.** Usage counts are not billing; subscriptions, invoices, plans, and customer lifecycle remain. |
+| 10 | Reporting and operations | **Partial foundations.** Health, audit, job status, usage counts, and feedback exist. Production telemetry, analytics, support operations, and recovery exercises remain. |
+| 11 | Pilot and independent review | **Not started.** Pilot feedback tooling and a trial guide exist, but no completed customer pilot or independent production review is evidenced. |
+| 12 | Commercial launch | **Not started.** Requires all preceding release gates, paid onboarding, and operational support. |
+
+## Current verification baseline
+
+The current Python suite passes **52 tests with 1 skipped**; Alembic reports one head, `20261221_0015`. The complete migration chain passes on temporary SQLite, and the disposable PostgreSQL 17 migration/RLS check passes, including organization creation and invitation acceptance. Frontend typecheck and production build pass with Node.js 24.24.0/pnpm 11.25.0. Browser checks verified the public careers listing, job details, first-time application confirmation, and case-insensitive duplicate confirmation. The applicant/profile/document lifecycle is also covered by focused API tests. Unauthenticated workspace API requests return 401 and cross-origin organization selection returns 403. Real WorkOS sign-in, verified-email claims, and the signed-in journey remain unverified because no WorkOS credentials are configured. Dependency installation required pnpm's `--trust-lockfile` option because supply-chain metadata verification was unavailable; see the inventory for this limitation and other launch gates.
+
+**Next:** Phase 4, configurable pipelines. Phase 2's real WorkOS journey remains an external verification gate before production use.

@@ -101,6 +101,12 @@ def extract_mentions(text: str) -> list[str]:
     return [canon for canon, pat in _PATTERNS.items() if pat.search(text)]
 
 
+def indexed_skill_mentions(text: str) -> list[str]:
+    """Canonical names appearing literally in text, for phrase lookup."""
+    folded = text.casefold()
+    return [name for name in TAXONOMY if name.casefold() in folded]
+
+
 def extract_skills(text: str) -> list[str]:
     """Canonical skills mentioned in text (plus obvious implications), in taxonomy order."""
     found = {canon for canon, pat in _PATTERNS.items() if pat.search(text)}

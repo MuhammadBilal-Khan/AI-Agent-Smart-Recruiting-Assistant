@@ -7,6 +7,8 @@ so a recruiter can still reach out after shortlisting.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -21,6 +23,23 @@ SENSITIVE_LINE = re.compile(
     r"^\s*(date of birth|dob|age|gender|sex|marital status|religion|nationality|father'?s name)\b.*$",
     re.I | re.M,
 )
+
+
+def identity_key_hash(email: str) -> str:
+    normalized_email = email.strip().casefold()
+    if not normalized_email:
+        raise ValueError("An email address is required to resolve candidate duplicates.")
+    encryption_key = os.getenv("DATA_ENCRYPTION_KEY")
+    if not encryption_key:
+        if os.getenv("RECRUITRAG_ENV", "development").lower() not in {"development", "test"}:
+            raise RuntimeError("DATA_ENCRYPTION_KEY is required to resolve candidate duplicates.")
+        encryption_key = "recruitrag-development-only"
+    lookup_key = hmac.new(
+        encryption_key.encode("utf-8"),
+        b"recruitrag:candidate-email-lookup:v1",
+        hashlib.sha256,
+    ).digest()
+    return hmac.new(lookup_key, normalized_email.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def extract_contact(text: str) -> dict[str, str]:

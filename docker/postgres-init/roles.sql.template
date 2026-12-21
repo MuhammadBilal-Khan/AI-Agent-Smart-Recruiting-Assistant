@@ -1,0 +1,11 @@
+CREATE ROLE recruitrag_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD :'app_password';
+CREATE ROLE recruitrag_retention LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD :'retention_password';
+CREATE ROLE recruitrag_provisioner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD :'provisioning_password';
+
+GRANT CONNECT ON DATABASE :"database_name" TO recruitrag_app, recruitrag_retention, recruitrag_provisioner;
+GRANT USAGE ON SCHEMA public TO recruitrag_app, recruitrag_retention, recruitrag_provisioner;
+
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO recruitrag_app;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE recruitrag IN SCHEMA public
+  GRANT SELECT ON TABLES TO recruitrag_app;

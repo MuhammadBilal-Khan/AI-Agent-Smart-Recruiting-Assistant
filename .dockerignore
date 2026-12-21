@@ -7,6 +7,7 @@ __pycache__
 .ruff_cache
 .streamlit/secrets.toml
 .env
+.db-secrets.env
 *.db
 *.py[cod]
 Untitled-1.ipynb

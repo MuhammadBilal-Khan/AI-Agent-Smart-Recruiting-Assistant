@@ -2,33 +2,214 @@
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from .agent import RecruiterAgent
-from .auth import Principal, require_admin, require_recruiter, require_viewer, validate_auth_configuration
+from .auth import Principal, current_principal, validate_auth_configuration
 from .llm import get_llm
 from .models import Requirement
 from .parsing import MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_BYTES, read_bytes
 from .pipeline import ScreeningResult, screen
-from .privacy import protect_payload, unprotect_payload
+from .privacy import identity_key_hash, protect_payload, unprotect_payload
 from .report import rows
-from .storage import RunStore, store_from_environment
+from .skills import TAXONOMY, indexed_skill_mentions
+from .storage import (
+    RequisitionConflict,
+    RequisitionSelfApproval,
+    RunStore,
+    TenantInvitationError,
+    TenantMembershipConflict,
+    store_from_environment,
+)
 
 MAX_FILES = 50
 MAX_JOB_DESCRIPTION_CHARS = 50_000
 DEFAULT_RETENTION_DAYS = 90
+PUBLIC_APPLICATION_PRIVACY_NOTICE_VERSION = "recruitment-v1"
+PUBLIC_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class ChatRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=32)
     question: str = Field(min_length=1, max_length=2_000)
+
+
+class RequisitionCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=20_000)
+    department: str | None = Field(default=None, max_length=200)
+    location: str | None = Field(default=None, max_length=200)
+    employment_type: Literal["full_time", "part_time", "contract", "temporary", "internship"] = "full_time"
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+class RequisitionDecision(BaseModel):
+    decision: Literal["approved", "rejected"]
+    reason: str | None = Field(default=None, max_length=2_000)
+
+
+class ApplicationCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    phone: str | None = Field(default=None, max_length=40)
+    source: str | None = Field(default=None, max_length=100)
+
+
+class ApplicationStageChange(BaseModel):
+    stage_key: str = Field(min_length=1, max_length=100)
+    status: Literal["active", "withdrawn", "hired", "rejected"] = "active"
+    reason: str | None = Field(default=None, max_length=2_000)
+
+
+class WorkflowStage(BaseModel):
+    key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=100)
+
+
+class WorkflowPublish(BaseModel):
+    key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    stages: list[WorkflowStage] = Field(min_length=2, max_length=20)
+
+
+class InterviewCreate(BaseModel):
+    interviewer: str = Field(min_length=1, max_length=200)
+    starts_at: datetime
+    ends_at: datetime
+    criteria: list[str] = Field(min_length=1, max_length=30)
+
+
+class FeedbackCreate(BaseModel):
+    ratings: dict[str, int] = Field(min_length=1, max_length=30)
+    notes: str = Field(min_length=1, max_length=5000)
+
+
+class TaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    due_at: datetime
+
+
+class TaskDecision(BaseModel):
+    status: Literal["completed", "cancelled"]
+
+
+class OfferCreate(BaseModel):
+    terms: str = Field(min_length=1, max_length=10000)
+
+
+class OfferOutcome(BaseModel):
+    status: Literal["accepted", "declined", "withdrawn"]
+
+
+class ExternalApplicationCreate(BaseModel):
+    provider: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9_-]+$")
+    external_id: str = Field(min_length=1, max_length=200)
+    requisition_id: str = Field(min_length=1, max_length=36)
+    name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=3, max_length=320)
+
+
+class PilotFeedbackCreate(BaseModel):
+    category: Literal["bug", "usability", "suggestion"]
+    priority: Literal["normal", "high", "blocker"] = "normal"
+    description: str = Field(min_length=1, max_length=3000)
+
+
+class PilotFeedbackUpdate(BaseModel):
+    status: Literal["open", "reviewed", "resolved"]
+
+
+class OrganizationInvitationCreate(BaseModel):
+    email: str = Field(min_length=5, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    role: Literal["admin", "recruiter", "hiring_manager", "interviewer", "viewer"]
+
+
+class OrganizationMembershipUpdate(BaseModel):
+    role: Literal["admin", "recruiter", "hiring_manager", "interviewer", "viewer"] | None = None
+    status: Literal["active", "inactive"] | None = None
+
+
+class OrganizationInvitationAccept(BaseModel):
+    token: str = Field(min_length=40, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+class OrganizationCreate(BaseModel):
+    slug: str = Field(min_length=2, max_length=63, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    display_name: str = Field(min_length=2, max_length=200)
+
+
+def current_tenant_principal(
+    request: Request,
+    tenant_id: str | None = Header(None, alias="X-Tenant-ID", max_length=36),
+    principal: Principal = Depends(current_principal),
+) -> Principal:
+    """Resolve a requested tenant through a verified identity's active membership."""
+    store: RunStore = request.app.state.store
+    environment = os.getenv("RECRUITRAG_ENV", "development").lower()
+    if not tenant_id and environment in {"development", "test"}:
+        tenant_id = store.organization_id
+    if not tenant_id:
+        raise HTTPException(400, "Select an organization using the X-Tenant-ID header.")
+    if principal.issuer is None:
+        raise HTTPException(403, "The authenticated identity has no verified issuer.")
+    try:
+        membership = store.membership_details(issuer=principal.issuer, subject=principal.subject, tenant_id=tenant_id)
+    except SQLAlchemyError as error:
+        raise HTTPException(503, "Organization membership could not be verified.") from error
+    if membership is None:
+        raise HTTPException(403, "You do not have an active membership in this organization.")
+    return Principal(
+        subject=principal.subject,
+        roles=frozenset({membership["role"]}),
+        email=principal.email,
+        email_verified=principal.email_verified,
+        issuer=principal.issuer,
+        tenant_id=tenant_id,
+        user_id=membership["user_id"],
+    )
+
+
+def require_tenant_viewer(principal: Principal = Depends(current_tenant_principal)) -> Principal:
+    # Run-level endpoints predate requisition assignments, so limit them to
+    # organization-wide roles until resource-level authorization is available.
+    if not principal.roles.intersection({"admin", "recruiter", "hiring_manager", "interviewer", "viewer"}):
+        raise HTTPException(403, "Organization access is required.")
+    return principal
+
+
+def require_tenant_recruiter(principal: Principal = Depends(current_tenant_principal)) -> Principal:
+    if not principal.roles.intersection({"admin", "recruiter"}):
+        raise HTTPException(403, "Recruiter access is required.")
+    return principal
+
+
+def require_tenant_admin(principal: Principal = Depends(current_tenant_principal)) -> Principal:
+    if "admin" not in principal.roles:
+        raise HTTPException(403, "Administrator access is required.")
+    return principal
+
+
+def _tenant_store(request: Request, principal: Principal) -> RunStore:
+    if principal.tenant_id is None:
+        raise HTTPException(403, "An active organization context is required.")
+    return request.app.state.store.for_tenant(principal.tenant_id)
+
+
+def _public_tenant_store(request: Request, tenant_id: str) -> RunStore:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,36}", tenant_id):
+        raise HTTPException(404, "Careers page not found.")
+    try:
+        return request.app.state.store.for_tenant(tenant_id)
+    except ValueError as error:
+        raise HTTPException(404, "Careers page not found.") from error
 
 
 def _production_settings() -> bool:
@@ -74,7 +255,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     app = FastAPI(
         title="RecruitRAG",
         version="0.2.0",
-        description="Human-reviewed, evidence-based resume screening for a single organization.",
+        description="Tenant-scoped, human-reviewed recruiting evidence workspace.",
         docs_url=None if production else "/docs",
         redoc_url=None if production else "/redoc",
         openapi_url=None if production else "/openapi.json",
@@ -89,22 +270,557 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(503, "The screening database is unavailable.") from error
         return {"status": "ok"}
 
+    @app.get("/organizations")
+    def list_organizations(
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+    ) -> list[dict[str, str]]:
+        response.headers["Cache-Control"] = "no-store"
+        if principal.issuer is None:
+            raise HTTPException(403, "The authenticated identity has no verified issuer.")
+        try:
+            return request.app.state.store.organizations_for_identity(
+                issuer=principal.issuer,
+                subject=principal.subject,
+            )
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "Organization memberships could not be loaded.") from error
+
+    @app.post("/organizations", status_code=201)
+    def create_organization(
+        body: OrganizationCreate,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        if principal.issuer is None or principal.email is None or not principal.email_verified:
+            raise HTTPException(403, "A verified email address is required to create an organization.")
+        display_name = body.display_name.strip()
+        if len(display_name) < 2:
+            raise HTTPException(422, "An organization name must contain at least two characters.")
+        try:
+            return request.app.state.store.create_organization_for_identity(
+                tenant_id=uuid.uuid4().hex,
+                slug=body.slug,
+                display_name=display_name,
+                issuer=principal.issuer,
+                subject=principal.subject,
+                email=principal.email,
+            )
+        except IntegrityError as error:
+            raise HTTPException(409, "That organization URL is already in use.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The organization could not be created.") from error
+
+    @app.get("/organization/members")
+    def list_organization_members(
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> list[dict[str, Any]]:
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).list_organization_members()
+
+    @app.patch("/organization/members/{membership_id}")
+    def update_organization_member(
+        membership_id: str,
+        body: OrganizationMembershipUpdate,
+        request: Request,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        if not body.model_fields_set.intersection({"role", "status"}):
+            raise HTTPException(422, "Provide a role or membership status to update.")
+        try:
+            result = _tenant_store(request, principal).update_organization_membership(
+                membership_id,
+                role=body.role,
+                status=body.status,
+                actor_sub=principal.subject,
+            )
+        except TenantMembershipConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The organization membership could not be updated.") from error
+        if result is None:
+            raise HTTPException(404, "Organization member not found.")
+        return result
+
+    @app.get("/organization/invitations")
+    def list_organization_invitations(
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> list[dict[str, Any]]:
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).list_tenant_invitations()
+
+    @app.post("/organization/invitations", status_code=201)
+    def create_organization_invitation(
+        body: OrganizationInvitationCreate,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required.")
+        email = body.email.strip().casefold()
+        if not email:
+            raise HTTPException(422, "An invitation email cannot be blank.")
+        try:
+            return _tenant_store(request, principal).create_tenant_invitation(
+                email,
+                body.role,
+                principal.user_id,
+                principal.subject,
+            )
+        except TenantInvitationError as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except IntegrityError as error:
+            raise HTTPException(409, "A pending invitation already exists for this email.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The organization invitation could not be created.") from error
+
+    @app.delete("/organization/invitations/{invitation_id}", status_code=204)
+    def revoke_organization_invitation(
+        invitation_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> Response:
+        try:
+            revoked = _tenant_store(request, principal).revoke_tenant_invitation(
+                invitation_id,
+                principal.subject,
+            )
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The organization invitation could not be revoked.") from error
+        if not revoked:
+            raise HTTPException(404, "Pending organization invitation not found.")
+        return Response(status_code=204)
+
+    @app.post("/organizations/invitations/accept")
+    def accept_organization_invitation(
+        body: OrganizationInvitationAccept,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(current_principal),
+    ) -> dict[str, str]:
+        response.headers["Cache-Control"] = "no-store"
+        if principal.issuer is None or principal.email is None or not principal.email_verified:
+            raise HTTPException(403, "A verified email address is required to accept an invitation.")
+        try:
+            return request.app.state.store.accept_tenant_invitation(
+                body.token,
+                issuer=principal.issuer,
+                subject=principal.subject,
+                email=principal.email,
+            )
+        except TenantInvitationError as error:
+            raise HTTPException(409, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The organization invitation could not be accepted.") from error
+
+    @app.post("/workflows", status_code=201)
+    def publish_workflow(
+        body: WorkflowPublish, request: Request,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required.")
+        stages = [{"key": stage.key, "label": stage.label.strip()} for stage in body.stages]
+        if len({stage["key"] for stage in stages}) != len(stages) or any(not stage["label"] for stage in stages):
+            raise HTTPException(422, "Stage keys must be unique and labels cannot be blank.")
+        try:
+            return _tenant_store(request, principal).publish_workflow(
+                body.key, stages, principal.subject, principal.user_id,
+            )
+        except IntegrityError as error:
+            raise HTTPException(409, "A workflow version was published concurrently. Retry.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The workflow could not be published.") from error
+
+    @app.get("/workflows")
+    def list_workflows(request: Request, principal: Principal = Depends(require_tenant_viewer)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_workflows()
+
+    @app.get("/public/{tenant_id}/jobs")
+    def list_public_jobs(
+        tenant_id: str,
+        request: Request,
+        response: Response,
+    ) -> list[dict[str, Any]]:
+        response.headers["Cache-Control"] = "no-store"
+        return _public_tenant_store(request, tenant_id).list_public_jobs()
+
+    @app.get("/public/{tenant_id}/jobs/{public_slug}")
+    def get_public_job(
+        tenant_id: str,
+        public_slug: str,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        job = _public_tenant_store(request, tenant_id).get_public_job(public_slug)
+        if job is None:
+            raise HTTPException(404, "Job not found.")
+        return job
+
+    @app.post("/public/{tenant_id}/jobs/{public_slug}/applications", status_code=201)
+    def submit_public_application(
+        tenant_id: str,
+        public_slug: str,
+        request: Request,
+        response: Response,
+        name: str = Form(..., min_length=1, max_length=200),
+        email: str = Form(..., min_length=3, max_length=320),
+        phone: str | None = Form(default=None, max_length=40),
+        consent: bool = Form(...),
+        resume: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        clean_name = name.strip()
+        normalized_email = email.strip().casefold()
+        if not clean_name or not PUBLIC_EMAIL_PATTERN.fullmatch(normalized_email):
+            raise HTTPException(422, "Enter a valid name and email address.")
+        if not consent:
+            raise HTTPException(422, "Consent to the privacy notice is required to apply.")
+        tenant_store = _public_tenant_store(request, tenant_id)
+        job = tenant_store.get_public_job(public_slug)
+        if job is None:
+            raise HTTPException(404, "Job not found.")
+        filename = PurePosixPath((resume.filename or "resume.txt").replace("\\", "/")).name
+        if not filename or len(filename) > 160:
+            raise HTTPException(422, "Use a resume filename no longer than 160 characters.")
+        data = resume.file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "The resume exceeds the 10 MB upload limit.")
+        try:
+            extracted = read_bytes(filename, data)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if not extracted.strip() or len(extracted) > 200_000:
+            raise HTTPException(422, "The resume must contain between 1 and 200,000 extracted characters.")
+        try:
+            email_hash = identity_key_hash(normalized_email)
+            identity_encrypted = protect_payload({
+                "name": clean_name,
+                "email": normalized_email,
+                "phone": phone.strip() if phone and phone.strip() else None,
+            })
+            document_content_encrypted = protect_payload({"filename": filename, "text": extracted})
+            document_original_encrypted = protect_payload({
+                "data": base64.b64encode(data).decode("ascii"),
+            })
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Candidate data could not be protected.") from error
+        try:
+            result = tenant_store.create_application(
+                requisition_id=job["requisition_id"],
+                application_id=uuid.uuid4().hex,
+                candidate_id=uuid.uuid4().hex,
+                identity_encrypted=identity_encrypted,
+                identity_key_hash=email_hash,
+                source="careers_portal",
+                actor_sub="public:careers_portal",
+                consent_at=datetime.now(timezone.utc),
+                privacy_notice_version=PUBLIC_APPLICATION_PRIVACY_NOTICE_VERSION,
+                document_content_encrypted=document_content_encrypted,
+                document_original_encrypted=document_original_encrypted,
+                document_skills=indexed_skill_mentions(extracted),
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except IntegrityError as error:
+            raise HTTPException(409, "The application conflicted with another submission. Please retry.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The application could not be saved. Please try again later.") from error
+        if result is None:
+            raise HTTPException(404, "Job not found.")
+        response.status_code = 200 if result["duplicate"] else 201
+        return {
+            "application_id": result["application_id"],
+            "message": "Your application has been received.",
+            "duplicate": result["duplicate"],
+        }
+
+    @app.post("/requisitions/{requisition_id}/publish")
+    def publish_requisition(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        try:
+            result = _tenant_store(request, principal).publish_requisition(requisition_id, principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The requisition could not be published.") from error
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.post("/requisitions/{requisition_id}/unpublish")
+    def unpublish_requisition(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        try:
+            result = _tenant_store(request, principal).unpublish_requisition(requisition_id, principal.subject)
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The requisition could not be unpublished.") from error
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.post("/requisitions", status_code=201)
+    def create_requisition(
+        body: RequisitionCreate,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(422, "A requisition title cannot be blank.")
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required to create a requisition.")
+        try:
+            return _tenant_store(request, principal).create_requisition(
+                requisition_id=uuid.uuid4().hex,
+                actor_user_id=principal.user_id,
+                actor_sub=principal.subject,
+                title=title,
+                description=body.description.strip(),
+                department=body.department.strip() if body.department and body.department.strip() else None,
+                location=body.location.strip() if body.location and body.location.strip() else None,
+                employment_type=body.employment_type,
+                workflow_id=body.workflow_id,
+            )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except IntegrityError as error:
+            raise HTTPException(422, "The selected workflow is unavailable in this organization.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The requisition could not be saved.") from error
+
+    @app.get("/requisitions")
+    def list_requisitions(
+        request: Request,
+        limit: int = 50,
+        principal: Principal = Depends(require_tenant_viewer),
+    ) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_requisitions(principal.subject, limit)
+
+    @app.get("/requisitions/{requisition_id}")
+    def get_requisition(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_viewer),
+    ) -> dict[str, Any]:
+        requisition = _tenant_store(request, principal).get_requisition(requisition_id, principal.subject)
+        if requisition is None:
+            raise HTTPException(404, "Requisition not found.")
+        return requisition
+
+    @app.post("/requisitions/{requisition_id}/submit")
+    def submit_requisition(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required.")
+        try:
+            approval = _tenant_store(request, principal).submit_requisition_for_approval(
+                requisition_id=requisition_id,
+                requester_user_id=principal.user_id,
+                actor_sub=principal.subject,
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The requisition could not be submitted.") from error
+        if approval is None:
+            raise HTTPException(404, "Requisition not found.")
+        return approval
+
+    @app.get("/requisitions/{requisition_id}/approvals")
+    def list_requisition_approvals(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_viewer),
+    ) -> list[dict[str, Any]]:
+        approvals = _tenant_store(request, principal).list_requisition_approvals(requisition_id, principal.subject)
+        if approvals is None:
+            raise HTTPException(404, "Requisition not found.")
+        return approvals
+
+    @app.post("/requisitions/{requisition_id}/approvals/{approval_id}/decision")
+    def decide_requisition_approval(
+        requisition_id: str,
+        approval_id: str,
+        body: RequisitionDecision,
+        request: Request,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required.")
+        if body.decision == "rejected" and not (body.reason and body.reason.strip()):
+            raise HTTPException(422, "A rejection reason is required.")
+        try:
+            decision = _tenant_store(request, principal).decide_requisition_approval(
+                requisition_id=requisition_id,
+                approval_id=approval_id,
+                approver_user_id=principal.user_id,
+                actor_sub=principal.subject,
+                decision=body.decision,
+                reason=body.reason,
+            )
+        except RequisitionSelfApproval as error:
+            raise HTTPException(403, str(error)) from error
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The approval decision could not be saved.") from error
+        if decision is None:
+            raise HTTPException(404, "Requisition approval not found.")
+        return decision
+
+    @app.post("/requisitions/{requisition_id}/applications", status_code=201)
+    def create_application(
+        requisition_id: str,
+        body: ApplicationCreate,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        if not body.name.strip() or not body.email.strip():
+            raise HTTPException(422, "Candidate name and email cannot be blank.")
+        try:
+            result = _tenant_store(request, principal).create_application(
+                requisition_id=requisition_id,
+                application_id=uuid.uuid4().hex,
+                candidate_id=uuid.uuid4().hex,
+                identity_encrypted=protect_payload({
+                    "name": body.name.strip(), "email": body.email.strip(),
+                    "phone": body.phone.strip() if body.phone and body.phone.strip() else None,
+                }),
+                identity_key_hash=identity_key_hash(body.email),
+                source=body.source.strip() if body.source and body.source.strip() else None,
+                actor_sub=principal.subject,
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except IntegrityError as error:
+            raise HTTPException(409, "This candidate application conflicts with an existing record.") from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The application could not be saved.") from error
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.get("/requisitions/{requisition_id}/applications")
+    def list_applications(
+        requisition_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_viewer),
+    ) -> list[dict[str, Any]]:
+        result = _tenant_store(request, principal).list_applications(requisition_id, principal.subject)
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.get("/candidates")
+    def list_candidates(
+        request: Request,
+        response: Response,
+        limit: int = 50,
+        offset: int = 0,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Use a limit from 1 to 100 and a nonnegative offset.")
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).list_candidates(limit, offset)
+
+    @app.get("/candidates/{candidate_id}")
+    def get_candidate_profile(
+        candidate_id: str,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        profile = _tenant_store(request, principal).get_candidate_profile(candidate_id, principal.subject)
+        if profile is None:
+            raise HTTPException(404, "Candidate not found.")
+        try:
+            identity = unprotect_payload(profile.pop("identity_encrypted"))
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Candidate identity could not be decrypted.") from error
+        return {**profile, "identity": identity}
+
+    @app.get("/applications/{application_id}/identity")
+    def reveal_application_identity(
+        application_id: str,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        encrypted = _tenant_store(request, principal).get_application_identity(application_id, principal.subject)
+        if encrypted is None:
+            raise HTTPException(404, "Application not found.")
+        try:
+            return unprotect_payload(encrypted)
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(503, "Candidate identity could not be decrypted.") from error
+
+    @app.post("/applications/{application_id}/stage")
+    def change_application_stage(
+        application_id: str,
+        body: ApplicationStageChange,
+        request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        stage_key = body.stage_key.strip()
+        if not stage_key:
+            raise HTTPException(422, "Stage cannot be blank.")
+        if body.status in {"rejected", "withdrawn"} and not (body.reason and body.reason.strip()):
+            raise HTTPException(422, "A reason is required when closing an application.")
+        try:
+            result = _tenant_store(request, principal).transition_application(
+                application_id, stage_key=stage_key, status=body.status,
+                reason=body.reason.strip() if body.reason and body.reason.strip() else None,
+                actor_sub=principal.subject,
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "The application stage could not be saved.") from error
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return result
+
     @app.get("/runs")
     def list_runs(
         request: Request,
-        principal: Principal = Depends(require_viewer),
+        principal: Principal = Depends(require_tenant_viewer),
     ) -> list[dict[str, Any]]:
-        return request.app.state.store.list_runs(principal.subject)
+        return _tenant_store(request, principal).list_runs(principal.subject)
 
     @app.get("/runs/{run_id}")
     def get_run(
         run_id: str,
         request: Request,
         response: Response,
-        principal: Principal = Depends(require_viewer),
+        principal: Principal = Depends(require_tenant_viewer),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
-        run = request.app.state.store.get_run(run_id, principal.subject)
+        run = _tenant_store(request, principal).get_run(run_id, principal.subject)
         if run is None:
             raise HTTPException(404, "Screening run not found or expired.")
         payload = _unprotect_run(run)
@@ -114,6 +830,344 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             "expires_at": run["expires_at"],
         }
 
+    @app.get("/integrations/applications/export")
+    def export_applications(request: Request, updated_since: datetime, limit: int = 100, offset: int = 0,
+                            principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        if updated_since.utcoffset() is None or not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Use a timestamp with a time zone, limit 1 to 100 and nonnegative offset.")
+        return _tenant_store(request, principal).export_applications(updated_since.astimezone(timezone.utc), limit, offset)
+
+    @app.post("/integrations/applications")
+    def import_application(body: ExternalApplicationCreate, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.name.strip() or not body.email.strip() or not body.external_id.strip():
+            raise HTTPException(422, "Name, email and external ID cannot be blank.")
+        try:
+            result = _tenant_store(request, principal).import_application(
+                body.provider, body.external_id.strip(), body.requisition_id,
+                protect_payload({"name": body.name.strip(), "email": body.email.strip(), "phone": None}),
+                principal.subject,
+                identity_key_hash(body.email),
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except IntegrityError as error:
+            raise HTTPException(409, "The external reference was imported concurrently. Retry the request.") from error
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.post("/pilot/feedback", status_code=201)
+    def submit_pilot_feedback(body: PilotFeedbackCreate, request: Request,
+                              principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.description.strip():
+            raise HTTPException(422, "Feedback cannot be blank.")
+        return _tenant_store(request, principal).add_pilot_feedback(
+            body.category, body.priority, body.description.strip(), principal.subject)
+
+    @app.get("/pilot/feedback")
+    def list_pilot_feedback(request: Request, limit: int = 50,
+                            principal: Principal = Depends(require_tenant_admin)) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100:
+            raise HTTPException(422, "Use a limit from 1 to 100.")
+        return _tenant_store(request, principal).list_pilot_feedback(limit)
+
+    @app.post("/pilot/feedback/{feedback_id}/status")
+    def update_pilot_feedback(feedback_id: str, body: PilotFeedbackUpdate, request: Request,
+                              principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        result = _tenant_store(request, principal).update_pilot_feedback(feedback_id, body.status, principal.subject)
+        if result is None:
+            raise HTTPException(404, "Feedback not found.")
+        return result
+
+    @app.get("/usage")
+    def usage(request: Request, month: str | None = None,
+              principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        if month is None:
+            now = datetime.now(timezone.utc)
+            month = f"{now.year:04d}-{now.month:02d}"
+        try:
+            start = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+            if month != start.strftime("%Y-%m") or start.year >= 9999:
+                raise ValueError
+            end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
+        except ValueError as error:
+            raise HTTPException(422, "Use a month in YYYY-MM format.") from error
+        return {"month": month, "counts": _tenant_store(request, principal).monthly_usage(start, end)}
+
+    @app.get("/jobs")
+    def list_jobs(request: Request, limit: int = 50,
+                  principal: Principal = Depends(require_tenant_admin)) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100:
+            raise HTTPException(422, "Use a limit from 1 to 100.")
+        return _tenant_store(request, principal).list_jobs(limit)
+
+    @app.post("/jobs/{job_id}/retry")
+    def retry_job(job_id: str, request: Request,
+                  principal: Principal = Depends(require_tenant_admin)) -> dict[str, str]:
+        if not _tenant_store(request, principal).retry_job(job_id, principal.subject):
+            raise HTTPException(409, "Only failed jobs can be retried.")
+        return {"job_id": job_id, "status": "queued"}
+
+    @app.post("/applications/{application_id}/offers", status_code=201)
+    def create_offer(application_id: str, body: OfferCreate, request: Request,
+                     principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.terms.strip():
+            raise HTTPException(422, "Offer terms cannot be blank.")
+        try:
+            result = _tenant_store(request, principal).create_offer(
+                application_id, protect_payload({"terms": body.terms.strip()}), principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return result
+
+    @app.get("/applications/{application_id}/offers")
+    def list_offers(application_id: str, request: Request,
+                    principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_offers(application_id)
+
+    @app.get("/offers/{offer_id}/terms")
+    def view_offer_terms(offer_id: str, request: Request, response: Response,
+                         principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        terms = _tenant_store(request, principal).offer_terms(offer_id, principal.subject)
+        if terms is None:
+            raise HTTPException(404, "Offer not found.")
+        return unprotect_payload(terms)
+
+    def change_offer(request: Request, principal: Principal, offer_id: str, status: str) -> dict[str, Any]:
+        try:
+            result = _tenant_store(request, principal).update_offer(offer_id, status, principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Offer not found.")
+        return result
+
+    @app.post("/offers/{offer_id}/approve")
+    def approve_offer(offer_id: str, request: Request,
+                      principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        return change_offer(request, principal, offer_id, "approved")
+
+    @app.post("/offers/{offer_id}/outcome")
+    def offer_outcome(offer_id: str, body: OfferOutcome, request: Request,
+                      principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        return change_offer(request, principal, offer_id, body.status)
+
+    @app.post("/applications/{application_id}/tasks", status_code=201)
+    def create_task(application_id: str, body: TaskCreate, request: Request,
+                    principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.title.strip() or body.due_at.utcoffset() is None:
+            raise HTTPException(422, "Provide a title and a due time with a time zone.")
+        result = _tenant_store(request, principal).create_task(
+            application_id, body.title.strip(), body.due_at.astimezone(timezone.utc), principal.subject)
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return result
+
+    @app.get("/applications/{application_id}/tasks")
+    def list_tasks(application_id: str, request: Request,
+                   principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_tasks(application_id)
+
+    @app.post("/tasks/{task_id}/status")
+    def finish_task(task_id: str, body: TaskDecision, request: Request,
+                    principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        try:
+            result = _tenant_store(request, principal).finish_task(task_id, body.status, principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Task not found.")
+        return result
+
+    @app.post("/applications/{application_id}/interviews", status_code=201)
+    def schedule_interview(application_id: str, body: InterviewCreate, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.interviewer.strip() or body.starts_at.utcoffset() is None or body.ends_at.utcoffset() is None:
+            raise HTTPException(422, "Provide an interviewer and times with time zones.")
+        if body.ends_at <= body.starts_at:
+            raise HTTPException(422, "The interview must end after it starts.")
+        criteria = [item.strip() for item in body.criteria]
+        if any(not item or len(item) > 100 for item in criteria) or len(set(criteria)) != len(criteria):
+            raise HTTPException(422, "Provide unique criterion names of 1 to 100 characters.")
+        try:
+            result = _tenant_store(request, principal).schedule_interview(
+                application_id, body.interviewer.strip(), body.starts_at.astimezone(timezone.utc),
+                body.ends_at.astimezone(timezone.utc), criteria, principal.subject,
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return result
+
+    @app.get("/applications/{application_id}/interviews")
+    def list_interviews(application_id: str, request: Request,
+                        principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_interviews(application_id)
+
+    @app.post("/interviews/{interview_id}/cancel")
+    def cancel_interview(interview_id: str, request: Request,
+                         principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        try:
+            result = _tenant_store(request, principal).cancel_interview(interview_id, principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Interview not found.")
+        return result
+
+    @app.get("/interviews/{interview_id}/calendar")
+    def interview_calendar(interview_id: str, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> Response:
+        interview = _tenant_store(request, principal).get_interview(interview_id)
+        if interview is None:
+            raise HTTPException(404, "Interview not found.")
+        def calendar_time(value: str) -> str:
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        status = "CANCELLED" if interview["status"] == "cancelled" else "CONFIRMED"
+        lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//RecruitRAG//Interviews//EN", "BEGIN:VEVENT",
+                 f"UID:{interview['interview_id']}@recruitrag", f"DTSTAMP:{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
+                 f"DTSTART:{calendar_time(interview['starts_at'])}", f"DTEND:{calendar_time(interview['ends_at'])}",
+                 "SUMMARY:Recruiting interview", f"STATUS:{status}", "END:VEVENT", "END:VCALENDAR", ""]
+        return Response("\r\n".join(lines), media_type="text/calendar", headers={
+            "Content-Disposition": 'attachment; filename="interview.ics"', "Cache-Control": "no-store"})
+
+    @app.post("/interviews/{interview_id}/feedback", status_code=201)
+    def record_feedback(interview_id: str, body: FeedbackCreate, request: Request,
+                        principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.notes.strip() or any(not key.strip() or len(key) > 100 or not 1 <= value <= 5
+                                         for key, value in body.ratings.items()):
+            raise HTTPException(422, "Provide notes and ratings from 1 to 5 for named criteria.")
+        try:
+            result = _tenant_store(request, principal).record_interview_feedback(
+                interview_id, body.ratings, body.notes.strip(), principal.subject,
+            )
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Interview not found.")
+        return result
+
+    @app.get("/interviews/{interview_id}/feedback")
+    def get_feedback(interview_id: str, request: Request, response: Response,
+                     principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = _tenant_store(request, principal).interview_feedback(interview_id)
+        if result is None:
+            raise HTTPException(404, "Interview feedback not found.")
+        return result
+
+    @app.post("/candidates/{candidate_id}/documents", status_code=201)
+    def upload_candidate_document(
+        candidate_id: str, request: Request, document: UploadFile = File(...),
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        filename = (document.filename or "document.txt").replace("\\", "/").split("/")[-1]
+        data = document.file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "The document exceeds the upload limit.")
+        try:
+            extracted = read_bytes(filename, data)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if not extracted.strip() or len(extracted) > 200_000:
+            raise HTTPException(422, "Extracted text must contain between 1 and 200,000 characters.")
+        result = _tenant_store(request, principal).add_candidate_document(
+            candidate_id, protect_payload({"filename": filename, "text": extracted}),
+            protect_payload({"data": base64.b64encode(data).decode("ascii")}), principal.subject,
+            skills=indexed_skill_mentions(extracted),
+        )
+        if result is None:
+            raise HTTPException(404, "Candidate not found.")
+        return result
+
+    @app.get("/candidates/{candidate_id}/documents")
+    def list_candidate_documents(
+        candidate_id: str, request: Request, response: Response, limit: int = 50, offset: int = 0,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Use a limit of 1 to 100 and a nonnegative offset.")
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).candidate_documents(candidate_id, limit, offset)
+
+    @app.get("/candidates/{candidate_id}/documents/search")
+    def search_candidate_documents(
+        candidate_id: str, request: Request, response: Response, q: str, limit: int = 20,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> list[dict[str, Any]]:
+        q = q.strip()
+        if not 1 <= len(q) <= 200 or not 1 <= limit <= 100:
+            raise HTTPException(422, "Use a query of 1 to 200 characters and a limit of 1 to 100.")
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).search_candidate_documents(candidate_id, q, limit)
+
+    @app.get("/documents/by-skill")
+    def search_documents_by_skill(
+        request: Request, response: Response, skill: str, limit: int = 50, offset: int = 0,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> list[dict[str, Any]]:
+        canonical = next((name for name in TAXONOMY if name.casefold() == skill.strip().casefold()), None)
+        if canonical is None or not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Use a canonical skill, a limit of 1 to 100 and a nonnegative offset.")
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).search_documents_by_skill(canonical, limit, offset)
+
+    @app.get("/documents/{document_id}/download")
+    def download_document(
+        document_id: str, request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> Response:
+        original = _tenant_store(request, principal).document_original(document_id, principal.subject)
+        if original is None:
+            raise HTTPException(404, "Document not found.")
+        data = base64.b64decode(unprotect_payload(original)["data"])
+        return Response(data, media_type="application/octet-stream", headers={
+            "Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="document"',
+        })
+
+    @app.post("/documents/preview")
+    def preview_documents(
+        response: Response,
+        documents: list[UploadFile] = File(...),
+        query: str = Form("", max_length=200),
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        if not documents or len(documents) > MAX_FILES:
+            raise HTTPException(400, f"Upload between 1 and {MAX_FILES} documents.")
+        terms = set(re.findall(r"\w+", query.casefold()))
+        results = []
+        total_bytes = 0
+        for position, upload in enumerate(documents, 1):
+            data = upload.file.read(MAX_UPLOAD_BYTES + 1)
+            total_bytes += len(data)
+            if len(data) > MAX_UPLOAD_BYTES or total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                raise HTTPException(413, "The document upload exceeds the size limit.")
+            filename = (upload.filename or f"document_{position}.txt").replace("\\", "/").split("/")[-1]
+            try:
+                content = read_bytes(filename, data)
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from error
+            passages = [line.strip() for line in content.splitlines() if line.strip()]
+            matches = []
+            for line in passages:
+                words = set(re.findall(r"\w+", line.casefold()))
+                score = len(terms & words)
+                if not terms or score:
+                    matches.append((score, line[:500]))
+            matches.sort(key=lambda match: match[0], reverse=True)
+            results.append({"document": filename, "character_count": len(content),
+                            "match_count": len(matches), "passages": [line for _, line in matches[:5]]})
+        return {"documents": results}
+
     @app.post("/screen")
     def screen_endpoint(
         request: Request,
@@ -121,7 +1175,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         resumes: list[UploadFile] = File(..., description="Resumes: pdf, docx, txt or md"),
         blind: bool = Form(True),
         offline: bool = Form(True),
-        principal: Principal = Depends(require_recruiter),
+        principal: Principal = Depends(require_tenant_recruiter),
     ) -> dict[str, Any]:
         if not job_description.strip():
             raise HTTPException(400, "A job description is required.")
@@ -181,7 +1235,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
                 "conversation": [],
             }
         )
-        request.app.state.store.create_run(
+        _tenant_store(request, principal).create_run(
             run_id=run_id,
             actor_sub=principal.subject,
             job_title=result.job_title,
@@ -199,17 +1253,18 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         run_id: str,
         request: Request,
         response: Response,
-        principal: Principal = Depends(require_recruiter),
+        principal: Principal = Depends(require_tenant_recruiter),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
-        run = request.app.state.store.get_run(run_id, principal.subject)
+        tenant_store = _tenant_store(request, principal)
+        run = tenant_store.get_run(run_id, principal.subject)
         if run is None:
             raise HTTPException(404, "Screening run not found or expired.")
         try:
             payload = _unprotect_run(run)
         except (RuntimeError, ValueError) as error:
             raise HTTPException(503, str(error)) from error
-        if not request.app.state.store.record_identity_reveal(run_id, principal.subject):
+        if not tenant_store.record_identity_reveal(run_id, principal.subject):
             raise HTTPException(404, "Screening run not found or expired.")
         return {"available": True, "identities": payload["identities"]}
 
@@ -217,9 +1272,10 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     def chat(
         req: ChatRequest,
         request: Request,
-        principal: Principal = Depends(require_recruiter),
+        principal: Principal = Depends(require_tenant_recruiter),
     ) -> dict[str, str]:
-        run = request.app.state.store.get_run(req.session_id, principal.subject)
+        tenant_store = _tenant_store(request, principal)
+        run = tenant_store.get_run(req.session_id, principal.subject)
         if run is None:
             raise HTTPException(404, "Screening run not found or expired.")
 
@@ -241,7 +1297,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         answer = agent.ask(req.question)
         if llm is not None:
             payload["conversation"] = agent.history[1:]
-            if not request.app.state.store.update_payload(
+            if not tenant_store.update_payload(
                 req.session_id,
                 principal.subject,
                 protect_payload(payload),
@@ -254,10 +1310,10 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         request: Request,
         response: Response,
         limit: int = 100,
-        _: Principal = Depends(require_admin),
+        principal: Principal = Depends(require_tenant_admin),
     ) -> list[dict[str, Any]]:
         response.headers["Cache-Control"] = "no-store"
-        return request.app.state.store.list_audit_events(limit)
+        return _tenant_store(request, principal).list_audit_events(limit)
 
     return app
 

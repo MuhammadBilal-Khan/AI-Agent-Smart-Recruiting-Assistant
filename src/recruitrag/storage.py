@@ -3,17 +3,435 @@
 from __future__ import annotations
 
 import os
+import re
+import hashlib
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, create_engine, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, event, func, select, text, update
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.exc import SQLAlchemyError
 
 
 class Base(DeclarativeBase):
     pass
+
+
+class RequisitionConflict(Exception):
+    """The requested requisition state transition is not valid."""
+
+
+class RequisitionSelfApproval(Exception):
+    """A requester attempted to approve their own requisition."""
+
+
+class TenantMembershipConflict(Exception):
+    """A membership change would leave a tenant without an active administrator."""
+
+
+class TenantInvitationError(Exception):
+    """An invitation is invalid, expired, or no longer available."""
+
+
+@event.listens_for(Session, "after_begin")
+def _set_transaction_tenant(session: Session, transaction, connection) -> None:
+    """Set transaction-local tenant context for PostgreSQL RLS policies."""
+    tenant_id = session.info.get("tenant_id")
+    if tenant_id and connection.dialect.name == "postgresql":
+        connection.execute(
+            text("SELECT set_config('app.current_tenant', :tenant_id, true)"),
+            {"tenant_id": tenant_id},
+        )
+
+
+class Tenant(Base):
+    """A customer organization sharing the SaaS application."""
+
+    __tablename__ = "tenants"
+
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(100), unique=True)
+    display_name: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UserIdentity(Base):
+    """Application identity keyed by the verified OIDC issuer and subject."""
+
+    __tablename__ = "user_identities"
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_user_identity_issuer_subject"),)
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    issuer: Mapped[str] = mapped_column(String(500))
+    subject: Mapped[str] = mapped_column(String(255))
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TenantMembership(Base):
+    """Tenant-scoped application role; identity-provider roles are not sufficient."""
+
+    __tablename__ = "tenant_memberships"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "user_id", name="uq_membership_tenant_user"),
+    )
+
+    membership_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("user_identities.user_id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TenantInvitation(Base):
+    """A single-use, email-bound invitation to a tenant."""
+
+    __tablename__ = "tenant_invitations"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_tenant_invitation_token_hash"),
+        ForeignKeyConstraint(
+            ["tenant_id", "invited_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_invitation_tenant_inviter",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'revoked', 'expired')",
+            name="ck_tenant_invitation_status",
+        ),
+        CheckConstraint(
+            "role IN ('admin', 'recruiter', 'hiring_manager', 'interviewer', 'viewer')",
+            name="ck_tenant_invitation_role",
+        ),
+        Index(
+            "uq_tenant_invitation_pending_email",
+            "tenant_id",
+            "email",
+            unique=True,
+            sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    invitation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(320))
+    role: Mapped[str] = mapped_column(String(32))
+    token_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    invited_by: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkflowDefinition(Base):
+    """Versioned, tenant-configurable recruiting stages and rules."""
+
+    __tablename__ = "workflow_definitions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "workflow_id", name="uq_workflow_tenant_id"),
+        UniqueConstraint("tenant_id", "workflow_key", "version", name="uq_workflow_tenant_key_version"),
+        ForeignKeyConstraint(
+            ["tenant_id", "created_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_workflow_tenant_creator_membership",
+        ),
+    )
+
+    workflow_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    workflow_key: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int] = mapped_column(Integer)
+    definition: Mapped[dict[str, Any]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(36))
+
+
+class Requisition(Base):
+    """An approved or in-progress hiring request owned by one tenant."""
+
+    __tablename__ = "requisitions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "requisition_id", name="uq_requisition_tenant_requisition"),
+        Index(
+            "uq_requisition_tenant_public_slug",
+            "tenant_id",
+            "public_slug",
+            unique=True,
+            sqlite_where=text("public_slug IS NOT NULL"),
+            postgresql_where=text("public_slug IS NOT NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "workflow_id"],
+            ["workflow_definitions.tenant_id", "workflow_definitions.workflow_id"],
+            name="fk_requisition_tenant_workflow",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "created_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_requisition_tenant_creator_membership",
+        ),
+    )
+
+    requisition_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    description: Mapped[str] = mapped_column(Text, default="")
+    department: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    location: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    employment_type: Mapped[str] = mapped_column(String(32), default="full_time")
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    public_slug: Mapped[str | None] = mapped_column(String(140), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    workflow_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CandidateRecord(Base):
+    """Tenant-owned candidate identity stored separately from application evidence."""
+
+    __tablename__ = "candidate_records"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "candidate_id", name="uq_candidate_tenant_candidate"),
+        Index(
+            "uq_candidate_records_tenant_identity_hash",
+            "tenant_id",
+            "identity_key_hash",
+            unique=True,
+            sqlite_where=text("identity_key_hash IS NOT NULL"),
+            postgresql_where=text("identity_key_hash IS NOT NULL"),
+        ),
+    )
+
+    candidate_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    identity_encrypted: Mapped[str] = mapped_column(Text)
+    identity_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Application(Base):
+    """A candidate's application to one requisition, with an explicit stage."""
+
+    __tablename__ = "applications"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "application_id", name="uq_application_tenant_application"),
+        UniqueConstraint("tenant_id", "candidate_id", "requisition_id", name="uq_application_candidate_requisition"),
+        ForeignKeyConstraint(
+            ["tenant_id", "candidate_id"],
+            ["candidate_records.tenant_id", "candidate_records.candidate_id"],
+            ondelete="CASCADE",
+            name="fk_application_tenant_candidate",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "requisition_id"],
+            ["requisitions.tenant_id", "requisitions.requisition_id"],
+            ondelete="CASCADE",
+            name="fk_application_tenant_requisition",
+        ),
+    )
+
+    application_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    candidate_id: Mapped[str] = mapped_column(String(36))
+    requisition_id: Mapped[str] = mapped_column(String(36), index=True)
+    stage_key: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    source: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    privacy_notice_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CandidateDocument(Base):
+    """A retained upload and its extracted text for a candidate."""
+
+    __tablename__ = "candidate_documents"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "candidate_id"],
+            ["candidate_records.tenant_id", "candidate_records.candidate_id"],
+            ondelete="CASCADE", name="fk_document_tenant_candidate",
+        ),
+    )
+
+    document_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), index=True)
+    content_encrypted: Mapped[str] = mapped_column(Text)
+    original_encrypted: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DocumentSkill(Base):
+    """Canonical skill mentions used for document search."""
+
+    __tablename__ = "document_skills"
+    __table_args__ = (Index("ix_document_skills_tenant_skill", "tenant_id", "skill"),)
+
+    document_id: Mapped[str] = mapped_column(ForeignKey("candidate_documents.document_id", ondelete="CASCADE"), primary_key=True)
+    skill: Mapped[str] = mapped_column(String(100), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36))
+
+
+LITERAL_INDEX_VERSION = "__literal_v1__"
+
+
+class Interview(Base):
+    """A scheduled interview for an application."""
+
+    __tablename__ = "interviews"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_interview_tenant_application",
+    ),)
+
+    interview_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    application_id: Mapped[str] = mapped_column(String(36), index=True)
+    interviewer: Mapped[str] = mapped_column(String(200))
+    criteria: Mapped[list[str]] = mapped_column(JSON)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class InterviewFeedback(Base):
+    __tablename__ = "interview_feedback"
+
+    interview_id: Mapped[str] = mapped_column(ForeignKey("interviews.interview_id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    ratings: Mapped[dict[str, int]] = mapped_column(JSON)
+    notes: Mapped[str] = mapped_column(Text)
+    recorded_by: Mapped[str] = mapped_column(String(255))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RecruitingTask(Base):
+    __tablename__ = "recruiting_tasks"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_task_tenant_application",
+    ),)
+
+    task_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    application_id: Mapped[str] = mapped_column(String(36), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Offer(Base):
+    __tablename__ = "offers"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_offer_tenant_application",
+    ),)
+    offer_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    application_id: Mapped[str] = mapped_column(String(36), index=True)
+    terms_encrypted: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20))
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+    __table_args__ = (UniqueConstraint("tenant_id", "dedup_key", name="uq_job_tenant_dedup"),)
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    dedup_key: Mapped[str] = mapped_column(String(150))
+    kind: Mapped[str] = mapped_column(String(50))
+    status: Mapped[str] = mapped_column(String(20))
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ExternalApplication(Base):
+    """An imported application reference from an external recruiting system."""
+    __tablename__ = "external_applications"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_external_tenant_application",
+    ),)
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(100), primary_key=True)
+    external_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    application_id: Mapped[str] = mapped_column(String(36))
+
+
+class PilotFeedback(Base):
+    __tablename__ = "pilot_feedback"
+    feedback_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    category: Mapped[str] = mapped_column(String(30))
+    priority: Mapped[str] = mapped_column(String(20))
+    description: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20))
+    submitted_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RequisitionApproval(Base):
+    """Auditable approval request and its single recorded decision."""
+
+    __tablename__ = "requisition_approvals"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "approval_id", name="uq_approval_tenant_approval"),
+        UniqueConstraint("tenant_id", "requisition_id", "request_number", name="uq_approval_request_number"),
+        CheckConstraint("request_number > 0", name="ck_requisition_approval_request_number"),
+        CheckConstraint(
+            "(status = 'pending' AND decided_by IS NULL AND decided_at IS NULL) OR "
+            "(status IN ('approved', 'rejected') AND decided_by IS NOT NULL AND decided_at IS NOT NULL)",
+            name="ck_requisition_approval_decision_fields",
+        ),
+        CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="ck_requisition_approval_status"),
+        ForeignKeyConstraint(
+            ["tenant_id", "requisition_id"],
+            ["requisitions.tenant_id", "requisitions.requisition_id"],
+            ondelete="CASCADE",
+            name="fk_approval_tenant_requisition",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "requested_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_approval_tenant_requester",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "decided_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_approval_tenant_decider",
+        ),
+    )
+
+    approval_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    requisition_id: Mapped[str] = mapped_column(String(36), index=True)
+    request_number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    requested_by: Mapped[str] = mapped_column(String(36))
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ScreeningRun(Base):
@@ -60,10 +478,1638 @@ class RunStore:
 
         self.organization_id = organization_id
         self.engine = create_engine(database_url, connect_args=connect_args, **engine_options)
-        self._sessions = sessionmaker(self.engine, expire_on_commit=False)
+        self._sessions = sessionmaker(self.engine, expire_on_commit=False, info={"tenant_id": organization_id})
 
     def create_schema(self) -> None:
         Base.metadata.create_all(self.engine)
+        if os.getenv("RECRUITRAG_ENV", "development").lower() in {"development", "test"}:
+            self.ensure_local_membership()
+
+    def for_tenant(self, tenant_id: str) -> RunStore:
+        """Return a cheap store view sharing the engine but scoped to one tenant."""
+        if not tenant_id or len(tenant_id) > 36:
+            raise ValueError("Tenant IDs must be between 1 and 36 characters.")
+        scoped = object.__new__(RunStore)
+        scoped.organization_id = tenant_id
+        scoped.engine = self.engine
+        scoped._sessions = sessionmaker(self.engine, expire_on_commit=False, info={"tenant_id": tenant_id})
+        return scoped
+
+    def ensure_local_membership(self) -> None:
+        """Seed an isolated local-only tenant so development never needs real data."""
+        tenant_id = self.organization_id
+        if not tenant_id or len(tenant_id) > 36:
+            raise ValueError("The local ORGANIZATION_ID must be between 1 and 36 characters.")
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            tenant = session.get(Tenant, tenant_id)
+            if tenant is None:
+                slug = re.sub(r"[^a-z0-9-]+", "-", tenant_id.lower()).strip("-") or "local"
+                session.add(Tenant(tenant_id=tenant_id, slug=slug[:100], display_name="Local development", status="active", created_at=now))
+                session.flush()
+            identity = session.scalar(
+                select(UserIdentity).where(UserIdentity.issuer == "local", UserIdentity.subject == "local-development")
+            )
+            if identity is None:
+                identity = UserIdentity(
+                    user_id=uuid.uuid4().hex,
+                    issuer="local",
+                    subject="local-development",
+                    email=None,
+                    created_at=now,
+                )
+                session.add(identity)
+                session.flush()
+            membership = session.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == tenant_id,
+                    TenantMembership.user_id == identity.user_id,
+                )
+            )
+            if membership is None:
+                session.add(
+                    TenantMembership(
+                        membership_id=uuid.uuid4().hex,
+                        tenant_id=tenant_id,
+                        user_id=identity.user_id,
+                        role="admin",
+                        status="active",
+                        created_at=now,
+                    )
+                )
+
+    def create_tenant(self, tenant_id: str, slug: str, display_name: str) -> None:
+        """Provision a tenant through a trusted operator workflow."""
+        if self.engine.dialect.name == "postgresql":
+            with self._sessions.begin() as session:
+                session.execute(
+                    text("SELECT public.create_tenant(:tenant_id, :slug, :display_name)"),
+                    {"tenant_id": tenant_id, "slug": slug, "display_name": display_name},
+                )
+            return
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            session.add(Tenant(tenant_id=tenant_id, slug=slug, display_name=display_name, status="active", created_at=now))
+
+    def create_organization_for_identity(
+        self, *, tenant_id: str, slug: str, display_name: str, issuer: str, subject: str, email: str,
+    ) -> dict[str, str]:
+        """Create a workspace and grant its verified creator the initial admin role."""
+        normalized_email = email.strip().casefold()
+        if self.engine.dialect.name == "postgresql":
+            with self._sessions.begin() as session:
+                row = session.execute(
+                    text(
+                        "SELECT * FROM public.create_organization_for_identity("
+                        ":tenant_id, :slug, :display_name, :issuer, :subject, :email)"
+                    ),
+                    {
+                        "tenant_id": tenant_id,
+                        "slug": slug,
+                        "display_name": display_name,
+                        "issuer": issuer,
+                        "subject": subject,
+                        "email": normalized_email,
+                    },
+                ).mappings().one()
+                return dict(row)
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            identity = session.scalar(
+                select(UserIdentity).where(UserIdentity.issuer == issuer, UserIdentity.subject == subject)
+            )
+            if identity is None:
+                identity = UserIdentity(
+                    user_id=uuid.uuid4().hex,
+                    issuer=issuer,
+                    subject=subject,
+                    email=normalized_email,
+                    created_at=now,
+                )
+                session.add(identity)
+                session.flush()
+            else:
+                identity.email = normalized_email
+            session.add(
+                Tenant(
+                    tenant_id=tenant_id,
+                    slug=slug,
+                    display_name=display_name,
+                    status="active",
+                    created_at=now,
+                )
+            )
+            session.flush()
+            session.add(
+                TenantMembership(
+                    membership_id=uuid.uuid4().hex,
+                    tenant_id=tenant_id,
+                    user_id=identity.user_id,
+                    role="admin",
+                    status="active",
+                    created_at=now,
+                )
+            )
+            self._add_event(session, subject, "tenant.organization_created", None, {
+                "tenant_id": tenant_id,
+                "slug": slug,
+            })
+            return {
+                "tenant_id": tenant_id,
+                "slug": slug,
+                "display_name": display_name,
+                "role": "admin",
+            }
+
+    def grant_membership(self, *, issuer: str, subject: str, email: str | None, tenant_id: str, role: str) -> None:
+        """Provision a verified identity's tenant role through a trusted operator workflow."""
+        if role not in {"admin", "recruiter", "hiring_manager", "interviewer", "viewer"}:
+            raise ValueError("Unknown tenant role.")
+        if self.engine.dialect.name == "postgresql":
+            with self._sessions.begin() as session:
+                session.execute(
+                    text(
+                        "SELECT public.grant_tenant_membership(:membership_id, :user_id, :issuer, "
+                        ":subject, :email, :tenant_id, :role)"
+                    ),
+                    {
+                        "membership_id": uuid.uuid4().hex,
+                        "user_id": uuid.uuid4().hex,
+                        "issuer": issuer,
+                        "subject": subject,
+                        "email": email,
+                        "tenant_id": tenant_id,
+                        "role": role,
+                    },
+                )
+            return
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            identity = session.scalar(select(UserIdentity).where(UserIdentity.issuer == issuer, UserIdentity.subject == subject))
+            if identity is None:
+                identity = UserIdentity(user_id=uuid.uuid4().hex, issuer=issuer, subject=subject, email=email, created_at=now)
+                session.add(identity)
+                session.flush()
+            else:
+                identity.email = email
+            membership = session.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == tenant_id,
+                    TenantMembership.user_id == identity.user_id,
+                )
+            )
+            if membership is None:
+                session.add(
+                    TenantMembership(
+                        membership_id=uuid.uuid4().hex,
+                        tenant_id=tenant_id,
+                        user_id=identity.user_id,
+                        role=role,
+                        status="active",
+                        created_at=now,
+                    )
+                )
+            else:
+                membership.role = role
+                membership.status = "active"
+
+    def membership_role(self, *, issuer: str, subject: str, tenant_id: str) -> str | None:
+        membership = self.membership_details(issuer=issuer, subject=subject, tenant_id=tenant_id)
+        return membership["role"] if membership else None
+
+    def membership_details(self, *, issuer: str, subject: str, tenant_id: str) -> dict[str, str] | None:
+        tenant_store = self.for_tenant(tenant_id)
+        with tenant_store._sessions() as session:
+            row = session.execute(
+                select(UserIdentity.user_id, TenantMembership.role)
+                .join(UserIdentity, UserIdentity.user_id == TenantMembership.user_id)
+                .join(Tenant, Tenant.tenant_id == TenantMembership.tenant_id)
+                .where(
+                    UserIdentity.issuer == issuer,
+                    UserIdentity.subject == subject,
+                    TenantMembership.tenant_id == tenant_id,
+                    TenantMembership.status == "active",
+                    Tenant.status == "active",
+                )
+            ).first()
+            return {"user_id": row.user_id, "role": row.role} if row else None
+
+    def organizations_for_identity(self, *, issuer: str, subject: str) -> list[dict[str, str]]:
+        if self.engine.dialect.name == "postgresql":
+            with self._sessions() as session:
+                rows = session.execute(
+                    text("SELECT * FROM public.list_user_organizations(:issuer, :subject)"),
+                    {"issuer": issuer, "subject": subject},
+                )
+                return [dict(row._mapping) for row in rows]
+        with self._sessions() as session:
+            rows = session.execute(
+                select(Tenant.tenant_id, Tenant.slug, Tenant.display_name, TenantMembership.role)
+                .join(TenantMembership, TenantMembership.tenant_id == Tenant.tenant_id)
+                .join(UserIdentity, UserIdentity.user_id == TenantMembership.user_id)
+                .where(
+                    UserIdentity.issuer == issuer,
+                    UserIdentity.subject == subject,
+                    TenantMembership.status == "active",
+                    Tenant.status == "active",
+                )
+                .order_by(Tenant.display_name, Tenant.tenant_id)
+            )
+            return [dict(row._mapping) for row in rows]
+
+    def list_organization_members(self) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.execute(
+                select(
+                    TenantMembership.membership_id,
+                    TenantMembership.user_id,
+                    UserIdentity.email,
+                    TenantMembership.role,
+                    TenantMembership.status,
+                    TenantMembership.created_at,
+                )
+                .join(UserIdentity, UserIdentity.user_id == TenantMembership.user_id)
+                .where(TenantMembership.tenant_id == self.organization_id)
+                .order_by(TenantMembership.created_at, TenantMembership.membership_id)
+            )
+            return [
+                {
+                    "membership_id": row.membership_id,
+                    "user_id": row.user_id,
+                    "email": row.email,
+                    "role": row.role,
+                    "status": row.status,
+                    "created_at": row.created_at.isoformat(),
+                }
+                for row in rows
+            ]
+
+    def update_organization_membership(
+        self, membership_id: str, *, role: str | None, status: str | None, actor_sub: str,
+    ) -> dict[str, Any] | None:
+        allowed_roles = {"admin", "recruiter", "hiring_manager", "interviewer", "viewer"}
+        if role is not None and role not in allowed_roles:
+            raise ValueError("Unknown tenant role.")
+        if status is not None and status not in {"active", "inactive"}:
+            raise ValueError("Unknown membership status.")
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            session.execute(
+                select(Tenant.tenant_id)
+                .where(Tenant.tenant_id == self.organization_id, Tenant.status == "active")
+                .with_for_update()
+            ).scalar_one_or_none()
+            membership = session.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == self.organization_id,
+                    TenantMembership.membership_id == membership_id,
+                )
+            )
+            if membership is None:
+                return None
+            next_role = role if role is not None else membership.role
+            next_status = status if status is not None else membership.status
+            if membership.role == "admin" and membership.status == "active" and (
+                next_role != "admin" or next_status != "active"
+            ):
+                other_admins = session.scalar(
+                    select(func.count()).select_from(TenantMembership).where(
+                        TenantMembership.tenant_id == self.organization_id,
+                        TenantMembership.role == "admin",
+                        TenantMembership.status == "active",
+                        TenantMembership.membership_id != membership_id,
+                    )
+                ) or 0
+                if other_admins == 0:
+                    raise TenantMembershipConflict(
+                        "The last active administrator cannot be deactivated or demoted."
+                    )
+            membership.role = next_role
+            membership.status = next_status
+            self._add_event(session, actor_sub, "tenant.membership_updated", None, {
+                "membership_id": membership.membership_id,
+                "role": membership.role,
+                "status": membership.status,
+            })
+            return {
+                "membership_id": membership.membership_id,
+                "user_id": membership.user_id,
+                "role": membership.role,
+                "status": membership.status,
+            }
+
+    def create_tenant_invitation(
+        self, email: str, role: str, invited_by: str, actor_sub: str,
+    ) -> dict[str, Any]:
+        if role not in {"admin", "recruiter", "hiring_manager", "interviewer", "viewer"}:
+            raise ValueError("Unknown tenant role.")
+        normalized_email = email.strip().casefold()
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(days=7)
+        with self._sessions.begin() as session:
+            session.execute(
+                update(TenantInvitation)
+                .where(
+                    TenantInvitation.tenant_id == self.organization_id,
+                    TenantInvitation.status == "pending",
+                    TenantInvitation.expires_at <= now,
+                )
+                .values(status="expired")
+            )
+            tenant = session.scalar(
+                select(Tenant).where(
+                    Tenant.tenant_id == self.organization_id,
+                    Tenant.status == "active",
+                )
+            )
+            if tenant is None:
+                raise TenantInvitationError("The organization is not active.")
+            duplicate = session.scalar(
+                select(TenantInvitation.invitation_id).where(
+                    TenantInvitation.tenant_id == self.organization_id,
+                    TenantInvitation.email == normalized_email,
+                    TenantInvitation.status == "pending",
+                    TenantInvitation.expires_at > now,
+                )
+            )
+            if duplicate is not None:
+                raise TenantInvitationError("A pending invitation already exists for this email.")
+            invitation = TenantInvitation(
+                invitation_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                email=normalized_email,
+                role=role,
+                token_hash=hashlib.sha256(token.encode("ascii")).hexdigest(),
+                status="pending",
+                invited_by=invited_by,
+                created_at=now,
+                expires_at=expires_at,
+            )
+            session.add(invitation)
+            self._add_event(session, actor_sub, "tenant.invitation_created", None, {
+                "invitation_id": invitation.invitation_id,
+                "role": role,
+            })
+            return {
+                "invitation_id": invitation.invitation_id,
+                "email": invitation.email,
+                "role": invitation.role,
+                "status": invitation.status,
+                "expires_at": invitation.expires_at.isoformat(),
+                "token": token,
+            }
+
+    def list_tenant_invitations(self) -> list[dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            session.execute(
+                update(TenantInvitation)
+                .where(
+                    TenantInvitation.tenant_id == self.organization_id,
+                    TenantInvitation.status == "pending",
+                    TenantInvitation.expires_at <= now,
+                )
+                .values(status="expired")
+            )
+            rows = session.scalars(
+                select(TenantInvitation)
+                .where(
+                    TenantInvitation.tenant_id == self.organization_id,
+                    TenantInvitation.status == "pending",
+                )
+                .order_by(TenantInvitation.created_at.desc())
+            ).all()
+            return [
+                {
+                    "invitation_id": row.invitation_id,
+                    "email": row.email,
+                    "role": row.role,
+                    "status": row.status,
+                    "created_at": row.created_at.isoformat(),
+                    "expires_at": row.expires_at.isoformat(),
+                }
+                for row in rows
+            ]
+
+    def revoke_tenant_invitation(self, invitation_id: str, actor_sub: str) -> bool:
+        with self._sessions.begin() as session:
+            invitation = session.scalar(
+                select(TenantInvitation).where(
+                    TenantInvitation.tenant_id == self.organization_id,
+                    TenantInvitation.invitation_id == invitation_id,
+                    TenantInvitation.status == "pending",
+                )
+            )
+            if invitation is None:
+                return False
+            invitation.status = "revoked"
+            self._add_event(session, actor_sub, "tenant.invitation_revoked", None, {
+                "invitation_id": invitation.invitation_id,
+            })
+            return True
+
+    def accept_tenant_invitation(
+        self, token: str, *, issuer: str, subject: str, email: str,
+    ) -> dict[str, str]:
+        token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+        normalized_email = email.strip().casefold()
+        if self.engine.dialect.name == "postgresql":
+            try:
+                with self._sessions.begin() as session:
+                    row = session.execute(
+                        text(
+                            "SELECT * FROM public.accept_tenant_invitation("
+                            ":token_hash, :issuer, :subject, :email)"
+                        ),
+                        {
+                            "token_hash": token_hash,
+                            "issuer": issuer,
+                            "subject": subject,
+                            "email": normalized_email,
+                        },
+                    ).mappings().first()
+                    if row is None:
+                        raise TenantInvitationError("The invitation is invalid or expired.")
+                    return dict(row)
+            except SQLAlchemyError as error:
+                original = error.orig
+                sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+                if sqlstate in {"22023", "23505"}:
+                    raise TenantInvitationError("The invitation is invalid, expired, or already used.") from error
+                raise
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            invitation = session.scalar(
+                select(TenantInvitation)
+                .where(TenantInvitation.token_hash == token_hash)
+                .with_for_update()
+            )
+            if (
+                invitation is None
+                or invitation.status != "pending"
+                or invitation.email != normalized_email
+            ):
+                raise TenantInvitationError("The invitation is invalid or expired.")
+            expires_at = invitation.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                raise TenantInvitationError("The invitation is invalid or expired.")
+            tenant = session.scalar(
+                select(Tenant).where(
+                    Tenant.tenant_id == invitation.tenant_id,
+                    Tenant.status == "active",
+                )
+            )
+            if tenant is None:
+                raise TenantInvitationError("The organization is not active.")
+            identity = session.scalar(
+                select(UserIdentity).where(
+                    UserIdentity.issuer == issuer,
+                    UserIdentity.subject == subject,
+                )
+            )
+            if identity is None:
+                identity = UserIdentity(
+                    user_id=uuid.uuid4().hex,
+                    issuer=issuer,
+                    subject=subject,
+                    email=normalized_email,
+                    created_at=now,
+                )
+                session.add(identity)
+                session.flush()
+            else:
+                identity.email = normalized_email
+            membership = session.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == invitation.tenant_id,
+                    TenantMembership.user_id == identity.user_id,
+                )
+            )
+            if membership is None:
+                session.add(
+                    TenantMembership(
+                        membership_id=uuid.uuid4().hex,
+                        tenant_id=invitation.tenant_id,
+                        user_id=identity.user_id,
+                        role=invitation.role,
+                        status="active",
+                        created_at=now,
+                    )
+                )
+            elif membership.status == "active":
+                raise TenantInvitationError("You already have active organization access.")
+            else:
+                membership.role = invitation.role
+                membership.status = "active"
+            invitation.status = "accepted"
+            invitation.accepted_at = now
+            self._add_event(session, subject, "tenant.invitation_accepted", None, {
+                "invitation_id": invitation.invitation_id,
+                "role": invitation.role,
+            })
+            return {
+                "tenant_id": tenant.tenant_id,
+                "display_name": tenant.display_name,
+                "role": invitation.role,
+            }
+
+    def create_requisition(
+        self,
+        *,
+        requisition_id: str,
+        actor_user_id: str,
+        actor_sub: str,
+        title: str,
+        description: str = "",
+        department: str | None,
+        location: str | None,
+        employment_type: str = "full_time",
+        workflow_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        requisition = Requisition(
+            requisition_id=requisition_id,
+            tenant_id=self.organization_id,
+            title=title,
+            description=description,
+            department=department,
+            location=location,
+            employment_type=employment_type,
+            status="draft",
+            workflow_id=workflow_id,
+            created_by=actor_user_id,
+            created_at=now,
+            updated_at=now,
+        )
+        with self._sessions.begin() as session:
+            if workflow_id is not None:
+                workflow = session.scalar(select(WorkflowDefinition).where(
+                    WorkflowDefinition.workflow_id == workflow_id,
+                    WorkflowDefinition.tenant_id == self.organization_id,
+                    WorkflowDefinition.status == "published",
+                ))
+                if workflow is None:
+                    raise ValueError("Select a published recruiting workflow.")
+            session.add(requisition)
+            session.flush()
+            self._add_event(
+                session,
+                actor_sub,
+                "requisition.created",
+                None,
+                {"requisition_id": requisition_id, "title": title},
+            )
+            return self._requisition_dict(requisition)
+
+    def update_requisition_details(
+        self,
+        requisition_id: str,
+        *,
+        title: str,
+        description: str,
+        department: str | None,
+        location: str | None,
+        employment_type: str,
+        actor_sub: str,
+    ) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            requisition = session.scalar(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.requisition_id == requisition_id,
+            ).with_for_update())
+            if requisition is None:
+                return None
+            if requisition.status != "draft" or requisition.published_at is not None:
+                raise RequisitionConflict("Only draft requisitions can be edited.")
+            requisition.title = title
+            requisition.description = description
+            requisition.department = department
+            requisition.location = location
+            requisition.employment_type = employment_type
+            requisition.updated_at = datetime.now(timezone.utc)
+            self._add_event(session, actor_sub, "requisition.updated", None, {
+                "requisition_id": requisition_id,
+            })
+            return self._requisition_dict(requisition)
+
+    def publish_requisition(self, requisition_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            requisition = session.scalar(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.requisition_id == requisition_id,
+            ).with_for_update())
+            if requisition is None:
+                return None
+            if requisition.status != "approved":
+                raise RequisitionConflict("Only approved requisitions can be published.")
+            if not requisition.description.strip():
+                raise RequisitionConflict("Add a job description before publishing.")
+            if requisition.published_at is None:
+                title_slug = re.sub(r"[^a-z0-9]+", "-", requisition.title.casefold()).strip("-")[:100]
+                requisition.public_slug = f"{title_slug or 'role'}-{requisition.requisition_id[:8]}"
+                requisition.published_at = datetime.now(timezone.utc)
+                requisition.updated_at = requisition.published_at
+                self._add_event(session, actor_sub, "requisition.published", None, {
+                    "requisition_id": requisition_id,
+                    "public_slug": requisition.public_slug,
+                })
+            return self._requisition_dict(requisition)
+
+    def unpublish_requisition(self, requisition_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            requisition = session.scalar(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.requisition_id == requisition_id,
+            ).with_for_update())
+            if requisition is None:
+                return None
+            if requisition.published_at is not None:
+                requisition.published_at = None
+                requisition.updated_at = datetime.now(timezone.utc)
+                self._add_event(session, actor_sub, "requisition.unpublished", None, {
+                    "requisition_id": requisition_id,
+                })
+            return self._requisition_dict(requisition)
+
+    def list_public_jobs(self) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            tenant = session.scalar(select(Tenant).where(
+                Tenant.tenant_id == self.organization_id,
+                Tenant.status == "active",
+            ))
+            if tenant is None:
+                return []
+            jobs = session.scalars(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.status == "approved",
+                Requisition.published_at.is_not(None),
+            ).order_by(Requisition.published_at.desc())).all()
+            return [self._public_job_dict(job, tenant.display_name) for job in jobs]
+
+    def get_public_job(self, public_slug: str) -> dict[str, Any] | None:
+        with self._sessions() as session:
+            tenant = session.scalar(select(Tenant).where(
+                Tenant.tenant_id == self.organization_id,
+                Tenant.status == "active",
+            ))
+            if tenant is None:
+                return None
+            job = session.scalar(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.public_slug == public_slug,
+                Requisition.status == "approved",
+                Requisition.published_at.is_not(None),
+            ))
+            return self._public_job_dict(job, tenant.display_name) if job else None
+
+    @staticmethod
+    def _public_job_dict(requisition: Requisition, organization_name: str) -> dict[str, Any]:
+        return {
+            "tenant_id": requisition.tenant_id,
+            "organization_name": organization_name,
+            "requisition_id": requisition.requisition_id,
+            "slug": requisition.public_slug,
+            "title": requisition.title,
+            "description": requisition.description,
+            "department": requisition.department,
+            "location": requisition.location,
+            "employment_type": requisition.employment_type,
+            "published_at": requisition.published_at.isoformat() if requisition.published_at else None,
+        }
+
+    def publish_workflow(self, key: str, stages: list[dict[str, str]], actor_sub: str,
+                         actor_user_id: str) -> dict[str, Any]:
+        with self._sessions.begin() as session:
+            version = (session.scalar(select(func.max(WorkflowDefinition.version)).where(
+                WorkflowDefinition.tenant_id == self.organization_id,
+                WorkflowDefinition.workflow_key == key,
+            )) or 0) + 1
+            workflow = WorkflowDefinition(
+                workflow_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                workflow_key=key, version=version, definition={"stages": stages},
+                status="published", created_at=datetime.now(timezone.utc), created_by=actor_user_id,
+            )
+            session.add(workflow)
+            self._add_event(session, actor_sub, "workflow.published", None, {
+                "workflow_id": workflow.workflow_id, "key": key, "version": version,
+            })
+            return self._workflow_dict(workflow)
+
+    def list_workflows(self) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(WorkflowDefinition).where(
+                WorkflowDefinition.tenant_id == self.organization_id,
+                WorkflowDefinition.status == "published",
+            ).order_by(WorkflowDefinition.workflow_key, WorkflowDefinition.version.desc())).all()
+            return [self._workflow_dict(row) for row in rows]
+
+    @staticmethod
+    def _workflow_dict(workflow: WorkflowDefinition) -> dict[str, Any]:
+        return {"workflow_id": workflow.workflow_id, "key": workflow.workflow_key,
+                "version": workflow.version, "stages": workflow.definition["stages"],
+                "status": workflow.status, "created_at": workflow.created_at.isoformat()}
+
+    def _application_stages(self, session: Session, requisition_id: str) -> list[str]:
+        requisition = session.scalar(select(Requisition).where(
+            Requisition.tenant_id == self.organization_id,
+            Requisition.requisition_id == requisition_id,
+        ))
+        if requisition and requisition.workflow_id:
+            workflow = session.scalar(select(WorkflowDefinition).where(
+                WorkflowDefinition.tenant_id == self.organization_id,
+                WorkflowDefinition.workflow_id == requisition.workflow_id,
+            ))
+            if workflow:
+                return [stage["key"] for stage in workflow.definition["stages"]]
+        return ["new", "screen", "interview", "offer"]
+
+    def create_application(
+        self, *, requisition_id: str, application_id: str, candidate_id: str,
+        identity_encrypted: str, source: str | None, actor_sub: str,
+        identity_key_hash: str | None = None,
+        consent_at: datetime | None = None,
+        privacy_notice_version: str | None = None,
+        document_content_encrypted: str | None = None,
+        document_original_encrypted: str | None = None,
+        document_skills: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        now = datetime.now(timezone.utc)
+        if (document_content_encrypted is None) != (document_original_encrypted is None):
+            raise ValueError("Both encrypted document payloads must be provided together.")
+        with self._sessions.begin() as session:
+            requisition = session.scalar(select(Requisition).where(
+                Requisition.requisition_id == requisition_id,
+                Requisition.tenant_id == self.organization_id,
+            ))
+            if requisition is None:
+                return None
+            if requisition.status != "approved":
+                raise RequisitionConflict("Applications can only be added to an approved requisition.")
+            candidate = None
+            if identity_key_hash is not None:
+                candidate = session.scalar(select(CandidateRecord).where(
+                    CandidateRecord.tenant_id == self.organization_id,
+                    CandidateRecord.identity_key_hash == identity_key_hash,
+                ).with_for_update())
+            if candidate is not None:
+                existing_application = session.scalar(select(Application).where(
+                    Application.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate.candidate_id,
+                    Application.requisition_id == requisition_id,
+                ))
+                if existing_application is not None:
+                    self._add_event(session, actor_sub, "application.duplicate_submission", None, {
+                        "application_id": existing_application.application_id,
+                        "requisition_id": requisition_id,
+                    })
+                    return {**self._application_dict(existing_application), "duplicate": True}
+                if candidate.deleted_at is not None:
+                    raise RequisitionConflict("A previously deleted candidate record requires administrator review.")
+            else:
+                candidate = CandidateRecord(
+                    candidate_id=candidate_id,
+                    tenant_id=self.organization_id,
+                    identity_encrypted=identity_encrypted,
+                    identity_key_hash=identity_key_hash,
+                    created_at=now,
+                )
+                session.add(candidate)
+                session.flush()
+            application = Application(
+                application_id=application_id, tenant_id=self.organization_id,
+                candidate_id=candidate.candidate_id, requisition_id=requisition_id,
+                stage_key=self._application_stages(session, requisition_id)[0], status="active", source=source,
+                consent_at=consent_at, privacy_notice_version=privacy_notice_version,
+                created_at=now, updated_at=now,
+            )
+            session.add(application)
+            session.flush()
+            document_id = None
+            if document_content_encrypted is not None and document_original_encrypted is not None:
+                document_id = uuid.uuid4().hex
+                document = CandidateDocument(
+                    document_id=document_id,
+                    tenant_id=self.organization_id,
+                    candidate_id=candidate.candidate_id,
+                    content_encrypted=document_content_encrypted,
+                    original_encrypted=document_original_encrypted,
+                    created_at=now,
+                )
+                session.add(document)
+                session.flush()
+                indexed_skills = set(document_skills or [])
+                if document_skills is not None:
+                    indexed_skills.add(LITERAL_INDEX_VERSION)
+                session.add_all(
+                    DocumentSkill(document_id=document_id, tenant_id=self.organization_id, skill=skill)
+                    for skill in sorted(indexed_skills)
+                )
+            self._add_event(session, actor_sub, "application.created", None, {
+                "application_id": application_id, "requisition_id": requisition_id,
+            })
+            result = {**self._application_dict(application), "duplicate": False}
+            if document_id is not None:
+                result["document_id"] = document_id
+            return result
+
+    def list_applications(self, requisition_id: str, actor_sub: str) -> list[dict[str, Any]] | None:
+        with self._sessions.begin() as session:
+            exists = session.scalar(select(Requisition.requisition_id).where(
+                Requisition.requisition_id == requisition_id,
+                Requisition.tenant_id == self.organization_id,
+            ))
+            if exists is None:
+                return None
+            applications = session.scalars(select(Application).where(
+                Application.requisition_id == requisition_id,
+                Application.tenant_id == self.organization_id,
+            ).order_by(Application.created_at.desc())).all()
+            self._add_event(session, actor_sub, "application.listed", None, {
+                "requisition_id": requisition_id, "count": len(applications),
+            })
+            return [self._application_dict(item) for item in applications]
+
+    def list_candidates(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.execute(
+                select(
+                    CandidateRecord,
+                    func.count(Application.application_id),
+                    func.max(Application.created_at),
+                )
+                .join(
+                    Application,
+                    (Application.tenant_id == CandidateRecord.tenant_id)
+                    & (Application.candidate_id == CandidateRecord.candidate_id),
+                )
+                .where(
+                    CandidateRecord.tenant_id == self.organization_id,
+                    CandidateRecord.deleted_at.is_(None),
+                )
+                .group_by(CandidateRecord.candidate_id)
+                .order_by(func.max(Application.created_at).desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            return [
+                {
+                    "candidate_id": candidate.candidate_id,
+                    "created_at": candidate.created_at.isoformat(),
+                    "application_count": application_count,
+                    "last_applied_at": last_applied_at.isoformat() if last_applied_at else None,
+                }
+                for candidate, application_count, last_applied_at in rows
+            ]
+
+    def get_candidate_profile(self, candidate_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            candidate = session.scalar(select(CandidateRecord).where(
+                CandidateRecord.tenant_id == self.organization_id,
+                CandidateRecord.candidate_id == candidate_id,
+                CandidateRecord.deleted_at.is_(None),
+            ))
+            if candidate is None:
+                return None
+            applications = session.execute(
+                select(Application, Requisition.title)
+                .join(
+                    Requisition,
+                    (Requisition.tenant_id == Application.tenant_id)
+                    & (Requisition.requisition_id == Application.requisition_id),
+                )
+                .where(
+                    Application.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate_id,
+                )
+                .order_by(Application.created_at.desc())
+            ).all()
+            self._add_event(session, actor_sub, "candidate.profile_viewed", None, {
+                "candidate_id": candidate_id,
+            })
+            return {
+                "candidate_id": candidate.candidate_id,
+                "identity_encrypted": candidate.identity_encrypted,
+                "created_at": candidate.created_at.isoformat(),
+                "applications": [
+                    {**self._application_dict(application), "requisition_title": title}
+                    for application, title in applications
+                ],
+            }
+
+    def get_application_identity(self, application_id: str, actor_sub: str) -> str | None:
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application).where(
+                Application.application_id == application_id,
+                Application.tenant_id == self.organization_id,
+            ))
+            if application is None:
+                return None
+            candidate = session.scalar(select(CandidateRecord).where(
+                CandidateRecord.candidate_id == application.candidate_id,
+                CandidateRecord.tenant_id == self.organization_id,
+                CandidateRecord.deleted_at.is_(None),
+            ))
+            if candidate is None:
+                return None
+            self._add_event(session, actor_sub, "application.identity_revealed", None, {
+                "application_id": application_id,
+            })
+            return candidate.identity_encrypted
+
+    def transition_application(
+        self, application_id: str, *, stage_key: str, status: str,
+        reason: str | None, actor_sub: str,
+    ) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application).where(
+                Application.application_id == application_id,
+                Application.tenant_id == self.organization_id,
+            ))
+            if application is None:
+                return None
+            if application.status != "active":
+                raise RequisitionConflict("A closed application cannot be changed.")
+            if stage_key not in self._application_stages(session, application.requisition_id):
+                raise RequisitionConflict("The stage is not part of this requisition's workflow.")
+            old_stage, old_status = application.stage_key, application.status
+            application.stage_key, application.status = stage_key, status
+            application.updated_at = datetime.now(timezone.utc)
+            self._add_event(session, actor_sub, "application.stage_changed", None, {
+                "application_id": application_id, "from_stage": old_stage,
+                "to_stage": stage_key, "from_status": old_status,
+                "to_status": status, "reason": reason,
+            })
+            return self._application_dict(application)
+
+    @staticmethod
+    def _application_dict(application: Application) -> dict[str, Any]:
+        return {
+            "application_id": application.application_id,
+            "candidate_id": application.candidate_id,
+            "requisition_id": application.requisition_id,
+            "stage_key": application.stage_key,
+            "status": application.status,
+            "source": application.source,
+            "consent_at": application.consent_at.isoformat() if application.consent_at else None,
+            "privacy_notice_version": application.privacy_notice_version,
+            "created_at": application.created_at.isoformat(),
+            "updated_at": application.updated_at.isoformat(),
+        }
+
+    def add_candidate_document(self, candidate_id: str, content: str, original: str,
+                               actor_sub: str, skills: list[str] | None = None) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            candidate = session.scalar(select(CandidateRecord).where(
+                CandidateRecord.tenant_id == self.organization_id,
+                CandidateRecord.candidate_id == candidate_id, CandidateRecord.deleted_at.is_(None),
+            ))
+            if candidate is None:
+                return None
+            document = CandidateDocument(document_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                                         candidate_id=candidate_id, content_encrypted=content,
+                                         original_encrypted=original, created_at=datetime.now(timezone.utc))
+            session.add(document)
+            session.flush()
+            indexed_skills = set(skills or [])
+            if skills is not None:
+                indexed_skills.add(LITERAL_INDEX_VERSION)
+            for skill in sorted(indexed_skills):
+                session.add(DocumentSkill(document_id=document.document_id, tenant_id=self.organization_id, skill=skill))
+            self._add_event(session, actor_sub, "document.added", None,
+                            {"document_id": document.document_id, "candidate_id": candidate_id})
+            return {"document_id": document.document_id, "candidate_id": candidate_id,
+                    "created_at": document.created_at.isoformat()}
+
+    def search_documents_by_skill(self, skill: str, limit: int, offset: int) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(CandidateDocument).join(
+                DocumentSkill, DocumentSkill.document_id == CandidateDocument.document_id
+            ).where(DocumentSkill.tenant_id == self.organization_id,
+                    CandidateDocument.tenant_id == self.organization_id,
+                    DocumentSkill.skill == skill)
+              .order_by(CandidateDocument.created_at.desc(), CandidateDocument.document_id.desc())
+              .limit(limit).offset(offset)).all()
+            return [{"document_id": row.document_id, "candidate_id": row.candidate_id,
+                     "created_at": row.created_at.isoformat()} for row in rows]
+
+    def backfill_document_skills(self) -> int:
+        from .privacy import unprotect_payload
+        from .skills import indexed_skill_mentions
+
+        with self._sessions.begin() as session:
+            rows = session.scalars(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+            ).execution_options(yield_per=50))
+            count = 0
+            for row in rows:
+                existing = set(session.scalars(select(DocumentSkill.skill).where(
+                    DocumentSkill.document_id == row.document_id, DocumentSkill.tenant_id == self.organization_id,
+                )))
+                skills = set(indexed_skill_mentions(unprotect_payload(row.content_encrypted)["text"])) | {LITERAL_INDEX_VERSION}
+                for skill in skills - existing:
+                    session.add(DocumentSkill(document_id=row.document_id, tenant_id=self.organization_id, skill=skill))
+                count += 1
+            return count
+
+    def candidate_documents(self, candidate_id: str, limit: int, offset: int) -> list[dict[str, Any]]:
+        from .privacy import unprotect_payload
+
+        with self._sessions() as session:
+            rows = session.scalars(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.candidate_id == candidate_id,
+            ).order_by(CandidateDocument.created_at.desc(), CandidateDocument.document_id.desc())
+              .limit(limit).offset(offset)).all()
+            return [{"document_id": row.document_id, "candidate_id": row.candidate_id,
+                     "created_at": row.created_at.isoformat(),
+                     "filename": unprotect_payload(row.content_encrypted)["filename"]} for row in rows]
+
+    def search_candidate_documents(self, candidate_id: str, query: str, limit: int) -> list[dict[str, Any]]:
+        from .privacy import unprotect_payload
+        from .skills import TAXONOMY
+
+        results = []
+        with self._sessions() as session:
+            statement = select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.candidate_id == candidate_id,
+            )
+            canonical = next((name for name in TAXONOMY if name.casefold() == query.casefold()), None)
+            if canonical:
+                indexed = select(DocumentSkill.document_id).where(
+                    DocumentSkill.tenant_id == self.organization_id,
+                    DocumentSkill.document_id == CandidateDocument.document_id,
+                )
+                matching = indexed.where(DocumentSkill.skill == canonical)
+                versioned = indexed.where(DocumentSkill.skill == LITERAL_INDEX_VERSION)
+                # Include older documents until their literal index is backfilled.
+                statement = statement.where(matching.exists() | ~versioned.exists())
+            rows = session.scalars(statement.order_by(CandidateDocument.created_at.desc(),
+                                                       CandidateDocument.document_id.desc())
+                                   .execution_options(yield_per=50))
+            for row in rows:
+                payload = unprotect_payload(row.content_encrypted)
+                position = payload["text"].casefold().find(query.casefold())
+                if position >= 0:
+                    results.append({"document_id": row.document_id, "filename": payload["filename"],
+                                    "created_at": row.created_at.isoformat(),
+                                    "excerpt": payload["text"][max(0, position - 100):position + len(query) + 200]})
+                    if len(results) >= limit:
+                        break
+        return results
+
+    def document_original(self, document_id: str, actor_sub: str) -> str | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.document_id == document_id,
+            ))
+            if row is None:
+                return None
+            self._add_event(session, actor_sub, "document.downloaded", None, {"document_id": document_id})
+            return row.original_encrypted
+
+    def schedule_interview(self, application_id: str, interviewer: str, starts_at: datetime,
+                           ends_at: datetime, criteria: list[str], actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application).where(
+                Application.tenant_id == self.organization_id, Application.application_id == application_id,
+            ))
+            if application is None:
+                return None
+            if application.status != "active":
+                raise RequisitionConflict("Only active applications can be scheduled.")
+            overlap = session.scalar(select(Interview.interview_id).where(
+                Interview.tenant_id == self.organization_id, Interview.status == "scheduled",
+                Interview.starts_at < ends_at, Interview.ends_at > starts_at,
+                (Interview.interviewer == interviewer) | (Interview.application_id == application_id),
+            ))
+            if overlap:
+                raise RequisitionConflict("The interviewer or application already has an overlapping interview.")
+            interview = Interview(interview_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                                  application_id=application_id, interviewer=interviewer, starts_at=starts_at,
+                                  ends_at=ends_at, criteria=criteria, status="scheduled", created_at=datetime.now(timezone.utc))
+            session.add(interview)
+            self._add_event(session, actor_sub, "interview.scheduled", None, {"interview_id": interview.interview_id})
+            return self._interview_dict(interview)
+
+    def list_interviews(self, application_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(Interview).where(Interview.tenant_id == self.organization_id,
+                Interview.application_id == application_id).order_by(Interview.starts_at)).all()
+            return [self._interview_dict(row) for row in rows]
+
+    def get_interview(self, interview_id: str) -> dict[str, Any] | None:
+        with self._sessions() as session:
+            row = session.scalar(select(Interview).where(Interview.tenant_id == self.organization_id,
+                                                         Interview.interview_id == interview_id))
+            return self._interview_dict(row) if row else None
+
+    def cancel_interview(self, interview_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(Interview).where(Interview.tenant_id == self.organization_id,
+                                                         Interview.interview_id == interview_id))
+            if row is None:
+                return None
+            if row.status != "scheduled":
+                raise RequisitionConflict("Only scheduled interviews can be cancelled.")
+            row.status = "cancelled"
+            self._add_event(session, actor_sub, "interview.cancelled", None, {"interview_id": interview_id})
+            return self._interview_dict(row)
+
+    def record_interview_feedback(self, interview_id: str, ratings: dict[str, int], notes: str,
+                                  actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(Interview).where(Interview.tenant_id == self.organization_id,
+                                                         Interview.interview_id == interview_id))
+            if row is None:
+                return None
+            if row.status != "scheduled":
+                raise RequisitionConflict("Feedback is already recorded or the interview was cancelled.")
+            if set(ratings) != set(row.criteria):
+                raise RequisitionConflict("Ratings must cover the interview's planned criteria.")
+            feedback = InterviewFeedback(interview_id=interview_id, tenant_id=self.organization_id,
+                                         ratings=ratings, notes=notes, recorded_by=actor_sub,
+                                         recorded_at=datetime.now(timezone.utc))
+            session.add(feedback)
+            row.status = "completed"
+            self._add_event(session, actor_sub, "interview.feedback_recorded", None, {"interview_id": interview_id})
+            return {"interview_id": interview_id, "ratings": ratings, "notes": notes,
+                    "recorded_at": feedback.recorded_at.isoformat()}
+
+    def interview_feedback(self, interview_id: str) -> dict[str, Any] | None:
+        with self._sessions() as session:
+            row = session.scalar(select(InterviewFeedback).where(
+                InterviewFeedback.tenant_id == self.organization_id, InterviewFeedback.interview_id == interview_id,
+            ))
+            if row is None:
+                return None
+            return {"interview_id": row.interview_id, "ratings": row.ratings, "notes": row.notes,
+                    "recorded_by": row.recorded_by, "recorded_at": row.recorded_at.isoformat()}
+
+    @staticmethod
+    def _interview_dict(row: Interview) -> dict[str, Any]:
+        return {"interview_id": row.interview_id, "application_id": row.application_id,
+                "interviewer": row.interviewer, "criteria": row.criteria, "starts_at": row.starts_at.isoformat(),
+                "ends_at": row.ends_at.isoformat(), "status": row.status}
+
+    def create_task(self, application_id: str, title: str, due_at: datetime, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            exists = session.scalar(select(Application.application_id).where(
+                Application.tenant_id == self.organization_id, Application.application_id == application_id))
+            if exists is None:
+                return None
+            row = RecruitingTask(task_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                                 application_id=application_id, title=title, due_at=due_at,
+                                 status="open", created_at=datetime.now(timezone.utc))
+            session.add(row)
+            self._enqueue_task_reminder(session, row)
+            self._add_event(session, actor_sub, "task.created", None, {"task_id": row.task_id})
+            return self._task_dict(row)
+
+    def _enqueue_task_reminder(self, session: Session, task: RecruitingTask) -> None:
+        session.add(BackgroundJob(job_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+            dedup_key=f"task-reminder:{task.task_id}", kind="mark_due_tasks", status="queued",
+            available_at=task.due_at, attempts=0, created_at=datetime.now(timezone.utc)))
+
+    def claim_job(self) -> dict[str, Any] | None:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            statement = select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id,
+                ((BackgroundJob.status == "queued") & (BackgroundJob.available_at <= now)) |
+                ((BackgroundJob.status == "running") & (BackgroundJob.lease_until <= now)))
+            row = session.scalar(statement.order_by(BackgroundJob.available_at).with_for_update(skip_locked=True).limit(1))
+            if row is None:
+                return None
+            if row.attempts >= 5:
+                row.status, row.lease_until = "failed", None
+                return None
+            row.status, row.lease_until = "running", now + timedelta(minutes=5)
+            row.attempts += 1
+            return {"job_id": row.job_id, "kind": row.kind, "attempt": row.attempts}
+
+    def finish_job(self, job_id: str, attempt: int, success: bool) -> None:
+        with self._sessions.begin() as session:
+            statement = select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id,
+                BackgroundJob.job_id == job_id, BackgroundJob.status == "running", BackgroundJob.attempts == attempt)
+            row = session.scalar(statement.with_for_update())
+            if row is None:
+                return
+            row.lease_until = None
+            if success:
+                row.status = "completed"
+            elif row.attempts >= 5:
+                row.status = "failed"
+            else:
+                row.status = "queued"
+                row.available_at = datetime.now(timezone.utc) + timedelta(seconds=30 * 2 ** (row.attempts - 1))
+
+    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id)
+                .order_by(BackgroundJob.created_at.desc()).limit(limit)).all()
+            return [{"job_id": row.job_id, "kind": row.kind, "status": row.status, "attempts": row.attempts,
+                     "available_at": row.available_at.isoformat()} for row in rows]
+
+    def retry_job(self, job_id: str, actor_sub: str) -> bool:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id,
+                BackgroundJob.job_id == job_id, BackgroundJob.status == "failed").with_for_update())
+            if row is None:
+                return False
+            row.status, row.attempts, row.lease_until = "queued", 0, None
+            row.available_at = datetime.now(timezone.utc)
+            self._add_event(session, actor_sub, "job.retried", None, {"job_id": job_id})
+            return True
+
+    def monthly_usage(self, start: datetime, end: datetime) -> dict[str, int]:
+        with self._sessions() as session:
+            counts = {}
+            for name, model in (("applications", Application), ("documents", CandidateDocument),
+                                ("interviews", Interview), ("offers", Offer)):
+                counts[name] = session.scalar(select(func.count()).select_from(model).where(
+                    model.tenant_id == self.organization_id, model.created_at >= start, model.created_at < end)) or 0
+            return counts
+
+    def add_pilot_feedback(self, category: str, priority: str, description: str, actor_sub: str) -> dict[str, Any]:
+        with self._sessions.begin() as session:
+            row = PilotFeedback(feedback_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                category=category, priority=priority, description=description, status="open",
+                submitted_by=actor_sub, created_at=datetime.now(timezone.utc))
+            session.add(row)
+            self._add_event(session, actor_sub, "pilot.feedback_submitted", None, {"feedback_id": row.feedback_id})
+            return self._pilot_feedback_dict(row)
+
+    def list_pilot_feedback(self, limit: int) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(PilotFeedback).where(PilotFeedback.tenant_id == self.organization_id)
+                .order_by(PilotFeedback.created_at.desc()).limit(limit)).all()
+            return [self._pilot_feedback_dict(row) for row in rows]
+
+    def update_pilot_feedback(self, feedback_id: str, status: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(PilotFeedback).where(PilotFeedback.tenant_id == self.organization_id,
+                PilotFeedback.feedback_id == feedback_id).with_for_update())
+            if row is None:
+                return None
+            row.status = status
+            self._add_event(session, actor_sub, "pilot.feedback_updated", None, {"feedback_id": feedback_id, "status": status})
+            return self._pilot_feedback_dict(row)
+
+    @staticmethod
+    def _pilot_feedback_dict(row: PilotFeedback) -> dict[str, Any]:
+        return {"feedback_id": row.feedback_id, "category": row.category, "priority": row.priority,
+                "description": row.description, "status": row.status, "created_at": row.created_at.isoformat()}
+
+    def import_application(self, provider: str, external_id: str, requisition_id: str,
+                           identity: str, actor_sub: str,
+                           identity_key_hash: str | None = None) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            reference = session.get(ExternalApplication, (self.organization_id, provider, external_id))
+            if reference:
+                application = session.scalar(select(Application).where(Application.tenant_id == self.organization_id,
+                    Application.application_id == reference.application_id))
+                if application and application.requisition_id != requisition_id:
+                    raise RequisitionConflict("This external reference belongs to another requisition.")
+                return self._application_dict(application) if application else None
+            requisition = session.scalar(select(Requisition).where(Requisition.tenant_id == self.organization_id,
+                                                                  Requisition.requisition_id == requisition_id))
+            if requisition is None:
+                return None
+            if requisition.status != "approved":
+                raise RequisitionConflict("Applications require an approved requisition.")
+            now = datetime.now(timezone.utc)
+            candidate = None
+            if identity_key_hash is not None:
+                candidate = session.scalar(select(CandidateRecord).where(
+                    CandidateRecord.tenant_id == self.organization_id,
+                    CandidateRecord.identity_key_hash == identity_key_hash,
+                ).with_for_update())
+            if candidate is not None and candidate.deleted_at is not None:
+                raise RequisitionConflict("A previously deleted candidate record requires administrator review.")
+            if candidate is None:
+                candidate = CandidateRecord(
+                    candidate_id=uuid.uuid4().hex,
+                    tenant_id=self.organization_id,
+                    identity_encrypted=identity,
+                    identity_key_hash=identity_key_hash,
+                    created_at=now,
+                )
+                session.add(candidate)
+                session.flush()
+            application = session.scalar(select(Application).where(
+                Application.tenant_id == self.organization_id,
+                Application.candidate_id == candidate.candidate_id,
+                Application.requisition_id == requisition_id,
+            ))
+            duplicate = application is not None
+            if application is None:
+                application = Application(application_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                    candidate_id=candidate.candidate_id, requisition_id=requisition_id,
+                    stage_key=self._application_stages(session, requisition_id)[0], status="active",
+                    source=provider, created_at=now, updated_at=now)
+                session.add(application)
+                session.flush()
+            session.add(ExternalApplication(tenant_id=self.organization_id, provider=provider,
+                external_id=external_id, application_id=application.application_id))
+            self._add_event(session, actor_sub, "application.imported", None,
+                            {"application_id": application.application_id, "provider": provider})
+            return {**self._application_dict(application), "duplicate": duplicate}
+
+    def export_applications(self, updated_since: datetime, limit: int, offset: int) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(Application).where(Application.tenant_id == self.organization_id,
+                Application.updated_at >= updated_since).order_by(Application.updated_at, Application.application_id)
+                .limit(limit).offset(offset)).all()
+            return [self._application_dict(row) for row in rows]
+
+    def list_tasks(self, application_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(RecruitingTask).where(RecruitingTask.tenant_id == self.organization_id,
+                RecruitingTask.application_id == application_id).order_by(RecruitingTask.due_at)).all()
+            return [self._task_dict(row) for row in rows]
+
+    def finish_task(self, task_id: str, status: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(RecruitingTask).where(RecruitingTask.tenant_id == self.organization_id,
+                                                               RecruitingTask.task_id == task_id))
+            if row is None:
+                return None
+            if row.status != "open":
+                raise RequisitionConflict("Only open tasks can be changed.")
+            row.status = status
+            self._add_event(session, actor_sub, f"task.{status}", None, {"task_id": task_id})
+            return self._task_dict(row)
+
+    def mark_due_tasks(self) -> int:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            rows = session.scalars(select(RecruitingTask).where(RecruitingTask.tenant_id == self.organization_id,
+                RecruitingTask.status == "open", RecruitingTask.reminded_at.is_(None), RecruitingTask.due_at <= now)
+                .with_for_update(skip_locked=True).limit(100)).all()
+            for row in rows:
+                row.reminded_at = now
+                self._add_event(session, "system:tasks", "task.due", None, {"task_id": row.task_id})
+            return len(rows)
+
+    @staticmethod
+    def _task_dict(row: RecruitingTask) -> dict[str, Any]:
+        return {"task_id": row.task_id, "application_id": row.application_id, "title": row.title,
+                "due_at": row.due_at.isoformat(), "status": row.status,
+                "reminded_at": row.reminded_at.isoformat() if row.reminded_at else None}
+
+    def create_offer(self, application_id: str, terms: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application).where(Application.tenant_id == self.organization_id,
+                                                                   Application.application_id == application_id))
+            if application is None:
+                return None
+            if application.status != "active":
+                raise RequisitionConflict("Offers require an active application.")
+            now = datetime.now(timezone.utc)
+            row = Offer(offer_id=uuid.uuid4().hex, tenant_id=self.organization_id, application_id=application_id,
+                        terms_encrypted=terms, status="draft", created_by=actor_sub, created_at=now, updated_at=now)
+            session.add(row)
+            self._add_event(session, actor_sub, "offer.created", None, {"offer_id": row.offer_id})
+            return self._offer_dict(row)
+
+    def list_offers(self, application_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(Offer).where(Offer.tenant_id == self.organization_id,
+                Offer.application_id == application_id).order_by(Offer.created_at.desc())).all()
+            return [self._offer_dict(row) for row in rows]
+
+    def offer_terms(self, offer_id: str, actor_sub: str) -> str | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(Offer).where(Offer.tenant_id == self.organization_id, Offer.offer_id == offer_id))
+            if row is None:
+                return None
+            self._add_event(session, actor_sub, "offer.terms_viewed", None, {"offer_id": offer_id})
+            return row.terms_encrypted
+
+    def update_offer(self, offer_id: str, status: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(Offer).where(Offer.tenant_id == self.organization_id, Offer.offer_id == offer_id))
+            if row is None:
+                return None
+            allowed = {"draft": {"approved", "withdrawn"}, "approved": {"accepted", "declined", "withdrawn"}}
+            if status not in allowed.get(row.status, set()):
+                raise RequisitionConflict("This offer transition is not available.")
+            row.status, row.updated_at = status, datetime.now(timezone.utc)
+            self._add_event(session, actor_sub, f"offer.{status}", None, {"offer_id": offer_id})
+            if status == "accepted":
+                task = RecruitingTask(task_id=uuid.uuid4().hex, tenant_id=self.organization_id,
+                    application_id=row.application_id, title="Prepare onboarding handoff", due_at=row.updated_at,
+                    status="open", created_at=row.updated_at)
+                session.add(task)
+                self._enqueue_task_reminder(session, task)
+            return self._offer_dict(row)
+
+    @staticmethod
+    def _offer_dict(row: Offer) -> dict[str, Any]:
+        return {"offer_id": row.offer_id, "application_id": row.application_id, "status": row.status,
+                "created_at": row.created_at.isoformat(), "updated_at": row.updated_at.isoformat()}
+
+    def list_requisitions(self, actor_sub: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._sessions.begin() as session:
+            requisitions = session.scalars(
+                select(Requisition)
+                .where(Requisition.tenant_id == self.organization_id)
+                .order_by(Requisition.created_at.desc())
+                .limit(max(1, min(limit, 100)))
+            ).all()
+            self._add_event(session, actor_sub, "requisition.listed", None, {"count": len(requisitions)})
+            return [self._requisition_dict(requisition) for requisition in requisitions]
+
+    def get_requisition(self, requisition_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            requisition = session.scalar(
+                select(Requisition).where(
+                    Requisition.requisition_id == requisition_id,
+                    Requisition.tenant_id == self.organization_id,
+                )
+            )
+            if requisition is None:
+                return None
+            self._add_event(
+                session,
+                actor_sub,
+                "requisition.viewed",
+                None,
+                {"requisition_id": requisition_id},
+            )
+            return self._requisition_dict(requisition)
+
+    def submit_requisition_for_approval(
+        self,
+        *,
+        requisition_id: str,
+        requester_user_id: str,
+        actor_sub: str,
+    ) -> dict[str, Any] | None:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            requisition = session.scalar(
+                select(Requisition)
+                .where(
+                    Requisition.requisition_id == requisition_id,
+                    Requisition.tenant_id == self.organization_id,
+                )
+                .with_for_update()
+            )
+            if requisition is None:
+                return None
+            if requisition.status != "draft":
+                raise RequisitionConflict("Only draft requisitions can be submitted for approval.")
+            request_number = session.scalar(
+                select(func.max(RequisitionApproval.request_number)).where(
+                    RequisitionApproval.tenant_id == self.organization_id,
+                    RequisitionApproval.requisition_id == requisition_id,
+                )
+            ) or 0
+            approval = RequisitionApproval(
+                approval_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                requisition_id=requisition_id,
+                request_number=request_number + 1,
+                status="pending",
+                requested_by=requester_user_id,
+                requested_at=now,
+            )
+            requisition.status = "pending_approval"
+            requisition.updated_at = now
+            session.add(approval)
+            session.flush()
+            self._add_event(
+                session,
+                actor_sub,
+                "requisition.submitted_for_approval",
+                None,
+                {"requisition_id": requisition_id, "approval_id": approval.approval_id},
+            )
+            return self._approval_dict(approval)
+
+    def list_requisition_approvals(self, requisition_id: str, actor_sub: str) -> list[dict[str, Any]] | None:
+        with self._sessions.begin() as session:
+            requisition_exists = session.scalar(
+                select(Requisition.requisition_id).where(
+                    Requisition.requisition_id == requisition_id,
+                    Requisition.tenant_id == self.organization_id,
+                )
+            )
+            if requisition_exists is None:
+                return None
+            approvals = session.scalars(
+                select(RequisitionApproval)
+                .where(
+                    RequisitionApproval.tenant_id == self.organization_id,
+                    RequisitionApproval.requisition_id == requisition_id,
+                )
+                .order_by(RequisitionApproval.request_number.desc())
+            ).all()
+            self._add_event(
+                session,
+                actor_sub,
+                "requisition.approvals_viewed",
+                None,
+                {"requisition_id": requisition_id},
+            )
+            return [self._approval_dict(approval) for approval in approvals]
+
+    def decide_requisition_approval(
+        self,
+        *,
+        requisition_id: str,
+        approval_id: str,
+        approver_user_id: str,
+        actor_sub: str,
+        decision: str,
+        reason: str | None,
+    ) -> dict[str, Any] | None:
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("Decision must be approved or rejected.")
+        if decision == "rejected" and not (reason and reason.strip()):
+            raise ValueError("A reason is required when rejecting a requisition.")
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            requisition = session.scalar(
+                select(Requisition)
+                .where(
+                    Requisition.requisition_id == requisition_id,
+                    Requisition.tenant_id == self.organization_id,
+                )
+                .with_for_update()
+            )
+            if requisition is None:
+                return None
+            approval = session.scalar(
+                select(RequisitionApproval)
+                .where(
+                    RequisitionApproval.approval_id == approval_id,
+                    RequisitionApproval.requisition_id == requisition_id,
+                    RequisitionApproval.tenant_id == self.organization_id,
+                )
+                .with_for_update()
+            )
+            if approval is None:
+                return None
+            if approval.status != "pending" or requisition.status != "pending_approval":
+                raise RequisitionConflict("This approval request is no longer pending.")
+            if approver_user_id in {approval.requested_by, requisition.created_by}:
+                raise RequisitionSelfApproval("The requester or requisition creator cannot approve it.")
+
+            approval.status = decision
+            approval.decided_by = approver_user_id
+            approval.decided_at = now
+            approval.decision_note = reason.strip() if reason else None
+            requisition.status = decision
+            requisition.updated_at = now
+            self._add_event(
+                session,
+                actor_sub,
+                f"requisition.{decision}",
+                None,
+                {"requisition_id": requisition_id, "approval_id": approval_id},
+            )
+            return {
+                "approval": self._approval_dict(approval),
+                "requisition": self._requisition_dict(requisition),
+            }
+
+    @staticmethod
+    def _requisition_dict(requisition: Requisition) -> dict[str, Any]:
+        return {
+            "requisition_id": requisition.requisition_id,
+            "title": requisition.title,
+            "description": requisition.description,
+            "department": requisition.department,
+            "location": requisition.location,
+            "employment_type": requisition.employment_type,
+            "status": requisition.status,
+            "public_slug": requisition.public_slug,
+            "published_at": requisition.published_at.isoformat() if requisition.published_at else None,
+            "workflow_id": requisition.workflow_id,
+            "created_by": requisition.created_by,
+            "created_at": requisition.created_at.isoformat(),
+            "updated_at": requisition.updated_at.isoformat(),
+        }
+
+    @staticmethod
+    def _approval_dict(approval: RequisitionApproval) -> dict[str, Any]:
+        return {
+            "approval_id": approval.approval_id,
+            "requisition_id": approval.requisition_id,
+            "request_number": approval.request_number,
+            "status": approval.status,
+            "requested_by": approval.requested_by,
+            "requested_at": approval.requested_at.isoformat(),
+            "decided_by": approval.decided_by,
+            "decided_at": approval.decided_at.isoformat() if approval.decided_at else None,
+            "decision_note": approval.decision_note,
+        }
 
     def check(self) -> None:
         with self._sessions() as session:
@@ -175,17 +2221,26 @@ class RunStore:
             self._add_event(session, actor_sub, "identity.revealed", run_id, {})
             return True
 
-    def purge_expired(self) -> int:
+    def purge_expired(self, *, all_tenants: bool = False) -> int:
+        if all_tenants and self.engine.dialect.name == "postgresql":
+            with self._sessions.begin() as session:
+                removed = session.scalar(text("SELECT public.purge_expired_screening_runs()"))
+                return int(removed or 0)
         now = datetime.now(timezone.utc)
         with self._sessions.begin() as session:
-            expired_runs = session.scalars(
-                select(ScreeningRun).where(
-                    ScreeningRun.organization_id == self.organization_id,
-                    ScreeningRun.expires_at <= now,
-                )
-            ).all()
+            query = select(ScreeningRun).where(ScreeningRun.expires_at <= now)
+            if not all_tenants:
+                query = query.where(ScreeningRun.organization_id == self.organization_id)
+            expired_runs = session.scalars(query).all()
             for run in expired_runs:
-                self._add_event(session, "system:retention", "screening.expired", run.run_id, {})
+                self._add_event(
+                    session,
+                    "system:retention",
+                    "screening.expired",
+                    run.run_id,
+                    {},
+                    organization_id=run.organization_id,
+                )
                 session.delete(run)
             return len(expired_runs)
 
@@ -216,11 +2271,20 @@ class RunStore:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         return expires_at <= now
 
-    def _add_event(self, session, actor_sub: str, event_type: str, run_id: str | None, details: dict[str, Any]) -> None:
+    def _add_event(
+        self,
+        session,
+        actor_sub: str,
+        event_type: str,
+        run_id: str | None,
+        details: dict[str, Any],
+        *,
+        organization_id: str | None = None,
+    ) -> None:
         session.add(
             AuditEvent(
                 event_id=uuid.uuid4().hex,
-                organization_id=self.organization_id,
+                organization_id=organization_id or self.organization_id,
                 actor_sub=actor_sub,
                 event_type=event_type,
                 run_id=run_id,
@@ -245,7 +2309,11 @@ class RunStore:
         }
 
 
-def store_from_environment() -> RunStore:
-    url = os.getenv("DATABASE_URL", "sqlite:///./recruitrag-v2.db")
+def store_from_environment(database_url_variable: str = "DATABASE_URL") -> RunStore:
+    url = os.getenv(database_url_variable)
+    if not url:
+        if database_url_variable != "DATABASE_URL" and os.getenv("RECRUITRAG_ENV", "development").lower() not in {"development", "test"}:
+            raise RuntimeError(f"{database_url_variable} must be configured for this production service.")
+        url = os.getenv("DATABASE_URL", "sqlite:///./recruitrag-v2.db")
     organization_id = os.getenv("ORGANIZATION_ID", "default")
     return RunStore(url, organization_id)
