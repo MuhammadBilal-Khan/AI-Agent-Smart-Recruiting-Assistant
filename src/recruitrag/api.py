@@ -118,6 +118,15 @@ class TaskDecision(BaseModel):
     status: Literal["completed", "cancelled"]
 
 
+class AutomationRuleCreate(BaseModel):
+    key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    event: Literal["application.stage_changed"] = "application.stage_changed"
+    to_stage: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    action: Literal["create_task"] = "create_task"
+    title: str = Field(min_length=1, max_length=200)
+    due_in_hours: int = Field(default=24, ge=0, le=8760)
+
+
 class OfferCreate(BaseModel):
     terms: str = Field(min_length=1, max_length=10000)
 
@@ -476,6 +485,29 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     @app.get("/workflows")
     def list_workflows(request: Request, principal: Principal = Depends(require_tenant_viewer)) -> list[dict[str, Any]]:
         return _tenant_store(request, principal).list_workflows()
+
+    @app.post("/automation/rules", status_code=201)
+    def publish_automation_rule(
+        body: AutomationRuleCreate, request: Request,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        if principal.user_id is None:
+            raise HTTPException(403, "An active user membership is required.")
+        return _tenant_store(request, principal).publish_automation_rule(
+            body.key,
+            body.event,
+            {"to_stage": body.to_stage},
+            {"type": body.action, "title": body.title.strip(), "due_in_hours": body.due_in_hours},
+            principal.subject,
+            principal.user_id,
+        )
+
+    @app.get("/automation/rules")
+    def list_automation_rules(
+        request: Request,
+        principal: Principal = Depends(require_tenant_viewer),
+    ) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_automation_rules()
 
     @app.get("/public/{tenant_id}/jobs")
     def list_public_jobs(

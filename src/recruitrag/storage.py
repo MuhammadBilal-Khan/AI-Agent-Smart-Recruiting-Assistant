@@ -153,6 +153,31 @@ class WorkflowDefinition(Base):
     created_by: Mapped[str] = mapped_column(String(36))
 
 
+class AutomationRule(Base):
+    """Organization-configured action triggered by a recruiting event."""
+
+    __tablename__ = "automation_rules"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "rule_key", "version", name="uq_automation_tenant_key_version"),
+        ForeignKeyConstraint(
+            ["tenant_id", "created_by"],
+            ["tenant_memberships.tenant_id", "tenant_memberships.user_id"],
+            name="fk_automation_tenant_creator_membership",
+        ),
+    )
+
+    rule_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), index=True)
+    rule_key: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int] = mapped_column(Integer)
+    event: Mapped[str] = mapped_column(String(100))
+    condition: Mapped[dict[str, Any]] = mapped_column(JSON)
+    action: Mapped[dict[str, Any]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(36))
+
+
 class Requisition(Base):
     """An approved or in-progress hiring request owned by one tenant."""
 
@@ -362,6 +387,8 @@ class BackgroundJob(Base):
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -1208,6 +1235,56 @@ class RunStore:
             ).order_by(WorkflowDefinition.workflow_key, WorkflowDefinition.version.desc())).all()
             return [self._workflow_dict(row) for row in rows]
 
+    def publish_automation_rule(
+            self, key: str, event: str, condition: dict[str, Any],
+            action: dict[str, Any], actor_sub: str, actor_user_id: str,
+    ) -> dict[str, Any]:
+            with self._sessions.begin() as session:
+                version = (session.scalar(select(func.max(AutomationRule.version)).where(
+                    AutomationRule.tenant_id == self.organization_id,
+                    AutomationRule.rule_key == key,
+                )) or 0) + 1
+                rule = AutomationRule(
+                    rule_id=uuid.uuid4().hex,
+                    tenant_id=self.organization_id,
+                    rule_key=key,
+                    version=version,
+                    event=event,
+                    condition=condition,
+                    action=action,
+                    status="active",
+                    created_at=datetime.now(timezone.utc),
+                    created_by=actor_user_id,
+                )
+                session.add(rule)
+                self._add_event(session, actor_sub, "automation_rule.published", None, {
+                    "rule_id": rule.rule_id,
+                    "key": key,
+                    "version": version,
+                })
+                return self._automation_rule_dict(rule)
+
+    def list_automation_rules(self) -> list[dict[str, Any]]:
+            with self._sessions() as session:
+                rows = session.scalars(select(AutomationRule).where(
+                    AutomationRule.tenant_id == self.organization_id,
+                    AutomationRule.status == "active",
+                ).order_by(AutomationRule.rule_key, AutomationRule.version.desc())).all()
+                return [self._automation_rule_dict(row) for row in rows]
+
+    @staticmethod
+    def _automation_rule_dict(rule: AutomationRule) -> dict[str, Any]:
+            return {
+                "rule_id": rule.rule_id,
+                "key": rule.rule_key,
+                "version": rule.version,
+                "event": rule.event,
+                "condition": rule.condition,
+                "action": rule.action,
+                "status": rule.status,
+                "created_at": rule.created_at.isoformat(),
+            }
+
     @staticmethod
     def _workflow_dict(workflow: WorkflowDefinition) -> dict[str, Any]:
         return {"workflow_id": workflow.workflow_id, "key": workflow.workflow_key,
@@ -1470,6 +1547,44 @@ class RunStore:
                 "to_stage": stage_key, "from_status": old_status,
                 "to_status": status, "reason": reason,
             })
+            rules = session.scalars(select(AutomationRule).where(
+                AutomationRule.tenant_id == self.organization_id,
+                AutomationRule.status == "active",
+                AutomationRule.event == "application.stage_changed",
+            ))
+            now = datetime.now(timezone.utc)
+            for rule in rules:
+                if rule.condition.get("to_stage") not in {stage_key, "*"}:
+                    continue
+                action = rule.action
+                if action.get("type") != "create_task":
+                    continue
+                title = str(action.get("title", "Follow up")).strip()[:200]
+                if not title:
+                    continue
+                due_at = now + timedelta(hours=int(action.get("due_in_hours", 24)))
+                payload = {
+                    "application_id": application_id,
+                    "title": title,
+                    "due_at": due_at.isoformat(),
+                }
+                dedup_key = f"automation:{rule.rule_id}:{application_id}"
+                existing = session.scalar(select(BackgroundJob.job_id).where(
+                    BackgroundJob.tenant_id == self.organization_id,
+                    BackgroundJob.dedup_key == dedup_key,
+                ))
+                if existing is None:
+                    session.add(BackgroundJob(
+                        job_id=uuid.uuid4().hex,
+                        tenant_id=self.organization_id,
+                        dedup_key=dedup_key,
+                        kind="execute_automation",
+                        status="queued",
+                        available_at=now,
+                        payload=payload,
+                        attempts=0,
+                        created_at=now,
+                    ))
             return self._application_dict(application)
 
     @staticmethod
@@ -1785,9 +1900,14 @@ class RunStore:
                 return None
             row.status, row.lease_until = "running", now + timedelta(minutes=5)
             row.attempts += 1
-            return {"job_id": row.job_id, "kind": row.kind, "attempt": row.attempts}
+            return {
+                "job_id": row.job_id,
+                "kind": row.kind,
+                "attempt": row.attempts,
+                "payload": row.payload,
+            }
 
-    def finish_job(self, job_id: str, attempt: int, success: bool) -> None:
+    def finish_job(self, job_id: str, attempt: int, success: bool, error: str | None = None) -> None:
         with self._sessions.begin() as session:
             statement = select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id,
                 BackgroundJob.job_id == job_id, BackgroundJob.status == "running", BackgroundJob.attempts == attempt)
@@ -1797,10 +1917,13 @@ class RunStore:
             row.lease_until = None
             if success:
                 row.status = "completed"
+                row.last_error = None
             elif row.attempts >= 5:
                 row.status = "failed"
+                row.last_error = (error or "Job failed after maximum attempts.")[:4000]
             else:
                 row.status = "queued"
+                row.last_error = (error or "Job failed.")[:4000]
                 row.available_at = datetime.now(timezone.utc) + timedelta(seconds=30 * 2 ** (row.attempts - 1))
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -1808,7 +1931,7 @@ class RunStore:
             rows = session.scalars(select(BackgroundJob).where(BackgroundJob.tenant_id == self.organization_id)
                 .order_by(BackgroundJob.created_at.desc()).limit(limit)).all()
             return [{"job_id": row.job_id, "kind": row.kind, "status": row.status, "attempts": row.attempts,
-                     "available_at": row.available_at.isoformat()} for row in rows]
+                     "available_at": row.available_at.isoformat(), "last_error": row.last_error} for row in rows]
 
     def retry_job(self, job_id: str, actor_sub: str) -> bool:
         with self._sessions.begin() as session:
@@ -1816,7 +1939,7 @@ class RunStore:
                 BackgroundJob.job_id == job_id, BackgroundJob.status == "failed").with_for_update())
             if row is None:
                 return False
-            row.status, row.attempts, row.lease_until = "queued", 0, None
+            row.status, row.attempts, row.lease_until, row.last_error = "queued", 0, None, None
             row.available_at = datetime.now(timezone.utc)
             self._add_event(session, actor_sub, "job.retried", None, {"job_id": job_id})
             return True
@@ -1939,6 +2062,53 @@ class RunStore:
             row.status = status
             self._add_event(session, actor_sub, f"task.{status}", None, {"task_id": task_id})
             return self._task_dict(row)
+
+    def execute_automation(self, payload: dict[str, Any] | None) -> int:
+        if not payload:
+            raise ValueError("Automation payload is missing.")
+        application_id = str(payload.get("application_id", "")).strip()
+        title = str(payload.get("title", "")).strip()
+        due_at_raw = str(payload.get("due_at", "")).strip()
+        if not application_id or not title or not due_at_raw:
+            raise ValueError("Automation payload is incomplete.")
+        try:
+            due_at = datetime.fromisoformat(due_at_raw)
+        except ValueError as error:
+            raise ValueError("Automation due time is invalid.") from error
+        if due_at.tzinfo is None:
+            due_at = due_at.replace(tzinfo=timezone.utc)
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application).where(
+                Application.tenant_id == self.organization_id,
+                Application.application_id == application_id,
+            ))
+            if application is None:
+                raise ValueError("Automation application no longer exists.")
+            existing = session.scalar(select(RecruitingTask.task_id).where(
+                RecruitingTask.tenant_id == self.organization_id,
+                RecruitingTask.application_id == application_id,
+                RecruitingTask.title == title,
+                RecruitingTask.status == "open",
+            ))
+            if existing is not None:
+                return 0
+            task = RecruitingTask(
+                task_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                application_id=application_id,
+                title=title,
+                due_at=due_at.astimezone(timezone.utc),
+                status="open",
+                created_at=datetime.now(timezone.utc),
+            )
+            session.add(task)
+            session.flush()
+            self._enqueue_task_reminder(session, task)
+            self._add_event(session, "system:automation", "automation.task_created", None, {
+                "application_id": application_id,
+                "task_id": task.task_id,
+            })
+            return 1
 
     def mark_due_tasks(self) -> int:
         now = datetime.now(timezone.utc)

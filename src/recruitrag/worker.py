@@ -16,12 +16,15 @@ def process_one(store) -> bool:
     if job is None:
         return False
     try:
-        if job["kind"] != "mark_due_tasks":
+        if job["kind"] == "mark_due_tasks":
+            store.mark_due_tasks()
+        elif job["kind"] == "execute_automation":
+            store.execute_automation(job.get("payload"))
+        else:
             raise ValueError("Unknown job kind")
-        store.mark_due_tasks()
-    except Exception:
+    except Exception as error:
         log.exception("Job %s failed on attempt %s", job["job_id"], job["attempt"])
-        store.finish_job(job["job_id"], job["attempt"], False)
+        store.finish_job(job["job_id"], job["attempt"], False, f"{type(error).__name__}: {error}")
     else:
         store.finish_job(job["job_id"], job["attempt"], True)
     return True

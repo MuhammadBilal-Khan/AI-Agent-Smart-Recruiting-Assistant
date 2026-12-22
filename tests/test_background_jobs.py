@@ -41,3 +41,65 @@ def test_task_job_retry_and_completion():
         assert process_one(store)
     finally:
         store.engine.dispose()
+
+
+def test_stage_automation_is_durable_and_idempotent():
+    store = RunStore("sqlite://", "local")
+    store.create_schema()
+    try:
+        now = datetime.now(timezone.utc)
+        requisition_id = uuid4().hex
+        with store._sessions.begin() as session:
+            member = session.scalar(
+                select(TenantMembership.user_id).where(TenantMembership.tenant_id == "local")
+            )
+            session.add(Requisition(
+                requisition_id=requisition_id,
+                tenant_id="local",
+                title="Engineer",
+                status="approved",
+                created_by=member,
+                created_at=now,
+                updated_at=now,
+            ))
+
+        rule = store.publish_automation_rule(
+            "screen_follow_up",
+            "application.stage_changed",
+            {"to_stage": "screen"},
+            {"type": "create_task", "title": "Complete recruiter screen", "due_in_hours": 24},
+            "local-development",
+            member,
+        )
+        assert rule["condition"] == {"to_stage": "screen"}
+        application = store.create_application(
+            requisition_id=requisition_id,
+            candidate_id=uuid4().hex,
+            application_id=uuid4().hex,
+            identity_encrypted=protect_payload({"name": "Example"}),
+            source=None,
+            actor_sub="local-development",
+        )
+        changed = store.transition_application(
+            application["application_id"],
+            stage_key="screen",
+            status="active",
+            reason=None,
+            actor_sub="local-development",
+        )
+        assert changed["stage_key"] == "screen"
+
+        job = store.claim_job()
+        assert job and job["kind"] == "execute_automation"
+        assert job["payload"]["title"] == "Complete recruiter screen"
+        assert store.execute_automation(job["payload"]) == 1
+        store.finish_job(job["job_id"], job["attempt"], True)
+
+        tasks = store.list_tasks(application["application_id"])
+        assert len(tasks) == 1
+        assert tasks[0]["title"] == "Complete recruiter screen"
+
+        assert len(store.list_tasks(application["application_id"])) == 1
+        assert store.execute_automation(job["payload"]) == 0
+    finally:
+        store.engine.dispose()

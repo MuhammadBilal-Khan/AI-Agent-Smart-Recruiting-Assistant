@@ -49,7 +49,15 @@ type Workflow = {
 type Approval = { approval_id: string; status: string };
 type Task = { task_id: string; title: string; due_at: string; status: string; reminded_at?: string };
 type Offer = { offer_id: string; status: string };
-type Job = { job_id: string; kind: string; status: string; attempts: number };
+type Job = { job_id: string; kind: string; status: string; attempts: number; last_error?: string };
+type AutomationRule = {
+  rule_id: string;
+  key: string;
+  version: number;
+  event: string;
+  condition: { to_stage: string };
+  action: { type: string; title: string; due_in_hours: number };
+};
 type PilotFeedback = { feedback_id: string; category: string; priority: string; description: string; status: string };
 type DocumentMatch = { document_id: string; filename: string; excerpt: string };
 type Scorecard = { ratings: Record<string, number>; notes: string };
@@ -109,6 +117,7 @@ export default function Workspace() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [offers, setOffers] = useState<Offer[]>([]);
   const [jobs, setJobs] = useState<Job[] | null>(null);
+  const [automationRules, setAutomationRules] = useState<AutomationRule[] | null>(null);
   const [usage, setUsage] = useState<Record<string, number> | null>(null);
   const [pilotFeedback, setPilotFeedback] = useState<PilotFeedback[] | null>(null);
   const [matches, setMatches] = useState<DocumentMatch[] | null>(null);
@@ -329,10 +338,39 @@ export default function Workspace() {
       </section>
     </>}
     {section === "Operations" && <section className="card"><div className="row"><h2>Operations</h2><button className="secondary" disabled={busy} onClick={() => void action(async () => {
-      const [j, u] = await Promise.all([api<Job[]>("/jobs"), api<{ counts: Record<string, number> }>("/usage")]); setJobs(j); setUsage(u.counts);
+      const [j, u, r] = await Promise.all([
+        api<Job[]>("/jobs"),
+        api<{ counts: Record<string, number> }>("/usage"),
+        api<AutomationRule[]>("/automation/rules"),
+      ]);
+      setJobs(j); setUsage(u.counts); setAutomationRules(r);
     }, "Operations updated.")}>Load admin overview</button></div>
       {usage && <p className="muted">This month · {Object.entries(usage).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>}
+      <h3>Workflow automation rules</h3>
+      {automationRules?.map(rule => <div className="item row" key={rule.rule_id}>
+        <strong>{rule.key} v{rule.version}</strong>
+        <span className="pill">{rule.event} → {rule.condition.to_stage}</span>
+        <span className="muted">{rule.action.title} · {rule.action.due_in_hours}h</span>
+      </div>)}
+      <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
+        await post("/automation/rules", {
+          key: f.get("key"),
+          event: "application.stage_changed",
+          to_stage: f.get("to_stage"),
+          action: "create_task",
+          title: f.get("title"),
+          due_in_hours: Number(f.get("hours")),
+        });
+        setAutomationRules(await api<AutomationRule[]>("/automation/rules"));
+      }, "Automation rule published."); }}>
+        <label>Rule key<input name="key" required pattern="[a-z][a-z0-9_]*" /></label>
+        <label>Trigger stage key<input name="to_stage" required pattern="[a-z][a-z0-9_]*" /></label>
+        <label>Task title<input name="title" required maxLength={200} /></label>
+        <label>Due in hours<input name="hours" type="number" min="0" max="8760" defaultValue="24" /></label>
+        <button disabled={busy}>Publish rule</button>
+      </form>
       {jobs?.map(j => <div className="item row" key={j.job_id}><span>{j.kind}</span><span className="pill">{j.status} · {j.attempts} attempts</span>
+        {j.last_error && <span className="muted">{j.last_error}</span>}
         {j.status === "failed" && <button disabled={busy} onClick={() => void action(async () => { await post(`/jobs/${j.job_id}/retry`, {}); setJobs(await api<Job[]>("/jobs")); }, "Job queued.")}>Retry</button>}</div>)}
     </section>}
     {section === "Pilot feedback" && <section className="card"><h2>Pilot feedback</h2><div className="grid">
