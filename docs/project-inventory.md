@@ -1,7 +1,7 @@
 # RecruitRAG project inventory
 
-**Snapshot:** 2026-12-21
-**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete. This is not a production-readiness or compliance certification.
+**Snapshot:** 2026-12-22
+**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete; Phase 4 configurable pipeline implementation and acceptance checks are complete. This is not a production-readiness or compliance certification.
 
 ## Executive summary
 
@@ -35,7 +35,7 @@ The current product still includes the original blind resume-screening and Strea
 | Workforce planning and requisitions | Requisition creation and submission; approval records and independent approval checks. | Headcount/budget planning, configurable approval policies, department/team administration, and complete planning UX. |
 | Jobs and publishing | Requisition creation/approval, public job listings and detail pages, and publish/unpublish controls. | Job templates, additional publication channels, and distribution tracking. |
 | Applications and candidate records | Public application form and confirmation, required privacy notice consent, encrypted identity and resume storage, organization-level candidate deduplication, candidate profile and application history, document upload/history/download/search, and audited identity reveal. | Talent pools, jurisdiction-specific notice/consent lifecycle, candidate self-service, and a complete retention/data-request workflow. |
-| Pipelines | Versioned ordered stage definitions and application stage-change endpoint. | Organization-level workflow builder, conditional transitions/triggers, rich permissions, and workflow change history/recovery. |
+| Pipelines | Organization-published versioned workflows, ordered stages, terminal outcomes, explicit allowed transitions, requisition assignment, and enforced application stage changes. | Conditional triggers, role-specific transition approvals, rich visual workflow editing, and workflow change history/recovery remain. |
 | Interview operations | Schedule/cancel interviews, criteria, feedback/scorecards, overlap checks, and calendar file download. | Live calendar availability/synchronization, rescheduling, invitations/reminders, time-zone UX validation, and concurrency-safe conflict protection. |
 | Communication and offers | Task/reminder records, offer draft/approval/outcome, and onboarding handoff task foundation. | Email templates and delivery, candidate updates, approval inbox, complete offer tracking, and HRIS handoff integration. |
 | AI assistance | Screening, document parsing, skill extraction/search, evidence retrieval, and recruiter Q&A/drafting foundations. | Source-linked structured outputs across planned functions, evaluation and fairness evidence, recruiter correction workflow, and production cost/latency/quality observability. |
@@ -46,7 +46,7 @@ The current product still includes the original blind resume-screening and Strea
 
 Verified in this assessment:
 
-- `uv run pytest -q`: **52 passed, 1 skipped**.
+- `uv run pytest -q`: **53 passed, 1 skipped**.
 - `uv run alembic heads`: one migration head, **`20261221_0015`**.
 - The complete Alembic chain upgrades successfully on temporary SQLite and on disposable PostgreSQL 17.
 - `scripts/run_postgres_rls.ps1` passed: application role restrictions, tenant-scoped reads, empty no-context reads, rejected cross-tenant writes, self-service organization creation, and email-bound single-use invitation acceptance.
@@ -56,6 +56,7 @@ Verified in this assessment:
 - Production server/browser smoke checks: signed-out workspace and invite screens render; unauthenticated API requests return **401** and cross-origin organization selection returns **403**.
 - Public browser journey: careers listing and job details load; first application returns a confirmation; a case-variant repeat submission returns the existing reference with a duplicate-specific confirmation and does not add another application.
 - Focused API tests verify candidate deduplication across roles, profile/application history, document persistence, encrypted identity, consent enforcement, and invalid resume rejection.
+- Focused workflow tests verify custom stage ordering, allowed transitions, terminal outcomes, and rejection of unconfigured application moves.
 - The test output reported a Starlette/httpx deprecation warning.
 - Focused organization/OIDC tests cover verified identity onboarding, email-bound single-use invitations, expiry, member role changes, last-admin protection, and WorkOS `client_id` validation.
 
@@ -81,4 +82,4 @@ Do not treat the repository as ready for real customer or applicant data until t
 
 ## Next phase
 
-Proceed to **Phase 4: Configurable pipelines**. Phase 3's browser and API acceptance evidence is recorded. Live WorkOS login, verified-email claims, invitation acceptance, and the signed-in workspace journey remain an external Phase 2 verification gate; do not treat them as complete or use the system with real customer/applicant data until verified.
+Proceed to **Phase 5: AI document processing**. Live WorkOS login and the signed-in workspace journey remain an external Phase 2 verification gate. Workflow trigger orchestration and role-specific transition approvals are deferred to later workflow and governance work; do not treat those controls as complete or use the system with real customer/applicant data until verified.

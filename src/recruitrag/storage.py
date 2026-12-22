@@ -1181,7 +1181,8 @@ class RunStore:
         }
 
     def publish_workflow(self, key: str, stages: list[dict[str, str]], actor_sub: str,
-                         actor_user_id: str) -> dict[str, Any]:
+                         actor_user_id: str,
+                         transitions: list[dict[str, str]] | None = None) -> dict[str, Any]:
         with self._sessions.begin() as session:
             version = (session.scalar(select(func.max(WorkflowDefinition.version)).where(
                 WorkflowDefinition.tenant_id == self.organization_id,
@@ -1189,7 +1190,8 @@ class RunStore:
             )) or 0) + 1
             workflow = WorkflowDefinition(
                 workflow_id=uuid.uuid4().hex, tenant_id=self.organization_id,
-                workflow_key=key, version=version, definition={"stages": stages},
+                workflow_key=key, version=version,
+                definition={"stages": stages, "transitions": transitions or []},
                 status="published", created_at=datetime.now(timezone.utc), created_by=actor_user_id,
             )
             session.add(workflow)
@@ -1210,6 +1212,7 @@ class RunStore:
     def _workflow_dict(workflow: WorkflowDefinition) -> dict[str, Any]:
         return {"workflow_id": workflow.workflow_id, "key": workflow.workflow_key,
                 "version": workflow.version, "stages": workflow.definition["stages"],
+                "transitions": workflow.definition.get("transitions", []),
                 "status": workflow.status, "created_at": workflow.created_at.isoformat()}
 
     def _application_stages(self, session: Session, requisition_id: str) -> list[str]:
@@ -1434,6 +1437,31 @@ class RunStore:
                 raise RequisitionConflict("A closed application cannot be changed.")
             if stage_key not in self._application_stages(session, application.requisition_id):
                 raise RequisitionConflict("The stage is not part of this requisition's workflow.")
+            requisition = session.scalar(select(Requisition).where(
+                Requisition.tenant_id == self.organization_id,
+                Requisition.requisition_id == application.requisition_id,
+            ))
+            if requisition and requisition.workflow_id:
+                workflow = session.scalar(select(WorkflowDefinition).where(
+                    WorkflowDefinition.tenant_id == self.organization_id,
+                    WorkflowDefinition.workflow_id == requisition.workflow_id,
+                ))
+                if workflow:
+                    transitions = workflow.definition.get("transitions", [])
+                    if stage_key != application.stage_key and transitions:
+                        allowed = {(item["from_key"], item["to_key"]) for item in transitions}
+                        if (application.stage_key, stage_key) not in allowed:
+                            raise RequisitionConflict(
+                                "The application cannot move from this stage to the selected stage."
+                            )
+                    stage = next((item for item in workflow.definition["stages"]
+                                  if item["key"] == stage_key), None)
+                    if stage and status != "active":
+                        outcome = stage.get("outcome", "active")
+                        if outcome == "active" or outcome != status:
+                            raise RequisitionConflict(
+                                "The application status must match a terminal stage outcome."
+                            )
             old_stage, old_status = application.stage_key, application.status
             application.stage_key, application.status = stage_key, status
             application.updated_at = datetime.now(timezone.utc)

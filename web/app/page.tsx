@@ -25,7 +25,13 @@ type CandidateProfile = {
 };
 type Interview = { interview_id: string; interviewer: string; starts_at: string; status: string; criteria: string[] };
 type Document = { document_id: string; filename: string; created_at: string };
-type Workflow = { workflow_id: string; key: string; version: number; stages: { key: string; label: string }[] };
+type Workflow = {
+  workflow_id: string;
+  key: string;
+  version: number;
+  stages: { key: string; label: string; outcome?: "active" | "hired" | "rejected" | "withdrawn" }[];
+  transitions?: { from_key: string; to_key: string }[];
+};
 type Approval = { approval_id: string; status: string };
 type Task = { task_id: string; title: string; due_at: string; status: string; reminded_at?: string };
 type Offer = { offer_id: string; status: string };
@@ -100,8 +106,15 @@ export default function Workspace() {
   const [busy, setBusy] = useState(false);
   const selected = applications.find(a => a.application_id === applicationId);
   const selectedRole = roles.find(r => r.requisition_id === roleId);
-  const stages = workflows.find(w => w.workflow_id === selectedRole?.workflow_id)?.stages ??
-    ["new", "screen", "interview", "offer"].map(key => ({ key, label: key }));
+  const selectedWorkflow = workflows.find(w => w.workflow_id === selectedRole?.workflow_id);
+  const stages = selectedWorkflow?.stages ??
+    ["new", "screen", "interview", "offer"].map(key => ({ key, label: key, outcome: "active" as const }));
+  const configuredTransitions = selectedWorkflow?.transitions ?? [];
+  const allowedStages = selected && configuredTransitions.length
+    ? stages.filter(stage => stage.key === selected.stage_key || configuredTransitions.some(
+        transition => transition.from_key === selected.stage_key && transition.to_key === stage.key,
+      ))
+    : stages;
 
   const selectOrganization = async (tenantId: string) => {
     setOrganizationBusy(true);
@@ -353,8 +366,19 @@ export default function Workspace() {
         <label>Pipeline<select name="workflow"><option value="">Default</option>{workflows.map(w => <option key={w.workflow_id} value={w.workflow_id}>{w.key} v{w.version}</option>)}</select></label>
         <button disabled={busy}>Create draft</button></form>
     </section><section className="card"><h3>Publish pipeline</h3><form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
-        await post("/workflows", { key: f.get("key"), stages: String(f.get("stages")).split(",").map(s => { const label = s.trim(); return { key: label.toLowerCase().replace(/\s+/g, "_"), label }; }) }); await refresh();
-      }, "Pipeline published."); }}><label>Pipeline key<input name="key" required pattern="[a-z][a-z0-9_]*"/></label><label>Stage names, comma separated<input name="stages" required/></label><button disabled={busy}>Publish version</button></form>
+        const rawStages = String(f.get("stages")).split(",").map(s => s.trim()).filter(Boolean);
+        const stages = rawStages.map((raw, index) => {
+          const label = raw.replace(/:(active|hired|rejected|withdrawn)$/i, "").trim();
+          const explicitOutcome = raw.match(/:(active|hired|rejected|withdrawn)$/i)?.[1]?.toLowerCase();
+          const normalized = label.toLowerCase();
+          const outcome = explicitOutcome ?? (index === rawStages.length - 1
+            ? "hired"
+            : /reject|declin|withdraw/.test(normalized) ? "rejected" : "active");
+          return { key: label.toLowerCase().replace(/\s+/g, "_"), label, outcome };
+        });
+        const transitions = stages.slice(0, -1).map((stage, index) => ({ from_key: stage.key, to_key: stages[index + 1].key }));
+        await post("/workflows", { key: f.get("key"), stages, transitions }); await refresh();
+      }, "Pipeline published."); }}><label>Pipeline key<input name="key" required pattern="[a-z][a-z0-9_]*"/></label><label>Stage names, comma separated<input name="stages" required/></label><small>Stages publish in order. Recruiters can move only to the next published stage.</small><button disabled={busy}>Publish version</button></form>
     </section></>}{section === "Applications" && <section className="card"><h2>Applications</h2>
       <label>Requisition<select value={roleId} onChange={e => setRoleId(e.target.value)}><option value="">Select a role</option>{roles.map(r => <option key={r.requisition_id} value={r.requisition_id}>{r.title} · {r.status}</option>)}</select></label>
       {roles.find(r => r.requisition_id === roleId)?.status === "draft" && <button disabled={busy} onClick={() => void action(async () => { await post(`/requisitions/${roleId}/submit`, {}); await refresh(); setApprovals(await api<Approval[]>(`/requisitions/${roleId}/approvals`)); }, "Submitted for approval.")}>Submit for approval</button>}
@@ -408,7 +432,7 @@ export default function Workspace() {
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/applications/${applicationId}/tasks`, { title: f.get("title"), due_at: new Date(String(f.get("due"))).toISOString() }); await loadDetails(); }, "Task created."); }}><label>Task title<input name="title" required/></label><label>Due time<input name="due" type="datetime-local" required/></label><button disabled={busy}>Add task</button></form></div>
       <div><h3>Pipeline stage</h3><form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
         await post(`/applications/${applicationId}/stage`, { stage_key: f.get("stage"), status: f.get("status"), reason: f.get("reason") || null }); await loadApplications();
-      }, "Application updated."); }}><label>Stage<select name="stage" key={selected.application_id + selected.stage_key} defaultValue={selected.stage_key}>{stages.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}</select></label><label>Status<select name="status" defaultValue={selected.status}>{["active", "withdrawn", "hired", "rejected"].map(s => <option key={s}>{s}</option>)}</select></label><label>Reason<input name="reason"/></label><button disabled={busy}>Update stage</button></form></div>
+      }, "Application updated."); }}><label>Stage<select name="stage" key={selected.application_id + selected.stage_key} defaultValue={selected.stage_key}>{allowedStages.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}</select></label><label>Status<select name="status" defaultValue={selected.status}>{["active", "withdrawn", "hired", "rejected"].map(s => <option key={s}>{s}</option>)}</select></label><label>Reason<input name="reason"/></label><button disabled={busy}>Update stage</button></form></div>
       <div><h3>Documents</h3>{documents.map(d => <p className="item" key={d.document_id}><a href={`/api/recruiting/documents/${d.document_id}/download`}>{d.filename}</a></p>)}
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
         setMatches(await api<DocumentMatch[]>(`/candidates/${selected.candidate_id}/documents/search?q=${encodeURIComponent(String(f.get("query")))}`));

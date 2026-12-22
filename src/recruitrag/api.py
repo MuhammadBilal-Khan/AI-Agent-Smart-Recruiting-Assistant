@@ -74,11 +74,18 @@ class ApplicationStageChange(BaseModel):
 class WorkflowStage(BaseModel):
     key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
     label: str = Field(min_length=1, max_length=100)
+    outcome: Literal["active", "hired", "rejected", "withdrawn"] = "active"
+
+
+class WorkflowTransition(BaseModel):
+    from_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    to_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
 
 
 class WorkflowPublish(BaseModel):
     key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
     stages: list[WorkflowStage] = Field(min_length=2, max_length=20)
+    transitions: list[WorkflowTransition] = Field(default_factory=list, max_length=200)
 
 
 class InterviewCreate(BaseModel):
@@ -433,12 +440,24 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if principal.user_id is None:
             raise HTTPException(403, "An active user membership is required.")
-        stages = [{"key": stage.key, "label": stage.label.strip()} for stage in body.stages]
+        stages = [{
+            "key": stage.key,
+            "label": stage.label.strip(),
+            "outcome": stage.outcome,
+        } for stage in body.stages]
         if len({stage["key"] for stage in stages}) != len(stages) or any(not stage["label"] for stage in stages):
             raise HTTPException(422, "Stage keys must be unique and labels cannot be blank.")
+        transitions = [{"from_key": transition.from_key, "to_key": transition.to_key}
+                       for transition in body.transitions]
+        stage_keys = {stage["key"] for stage in stages}
+        if any(transition["from_key"] not in stage_keys or transition["to_key"] not in stage_keys
+               or transition["from_key"] == transition["to_key"] for transition in transitions):
+            raise HTTPException(422, "Workflow transitions must reference two different published stages.")
+        if len({(transition["from_key"], transition["to_key"]) for transition in transitions}) != len(transitions):
+            raise HTTPException(422, "Workflow transitions must be unique.")
         try:
             return _tenant_store(request, principal).publish_workflow(
-                body.key, stages, principal.subject, principal.user_id,
+                body.key, stages, principal.subject, principal.user_id, transitions,
             )
         except IntegrityError as error:
             raise HTTPException(409, "A workflow version was published concurrently. Retry.") from error
