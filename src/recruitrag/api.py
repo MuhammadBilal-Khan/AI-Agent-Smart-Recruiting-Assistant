@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from .agent import RecruiterAgent
 from .auth import Principal, current_principal, validate_auth_configuration
+from .document_processing import extract_document
 from .llm import get_llm
 from .models import Requirement
 from .parsing import MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_BYTES, read_bytes
@@ -86,6 +87,14 @@ class WorkflowPublish(BaseModel):
     key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
     stages: list[WorkflowStage] = Field(min_length=2, max_length=20)
     transitions: list[WorkflowTransition] = Field(default_factory=list, max_length=200)
+
+
+class DocumentExtractionReview(BaseModel):
+    skills: list[str] = Field(default_factory=list, max_length=200)
+    years_experience: float = Field(default=0, ge=0, le=80)
+    education: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    experience: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    note: str | None = Field(default=None, max_length=2_000)
 
 
 class InterviewCreate(BaseModel):
@@ -532,7 +541,12 @@ def create_app(store: RunStore | None = None) -> FastAPI:
                 "email": normalized_email,
                 "phone": phone.strip() if phone and phone.strip() else None,
             })
-            document_content_encrypted = protect_payload({"filename": filename, "text": extracted})
+            structured = extract_document(extracted)
+            document_content_encrypted = protect_payload({
+                "filename": filename,
+                "text": extracted,
+                "structured": structured,
+            })
             document_original_encrypted = protect_payload({
                 "data": base64.b64encode(data).decode("ascii"),
             })
@@ -1098,8 +1112,13 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(400, str(error)) from error
         if not extracted.strip() or len(extracted) > 200_000:
             raise HTTPException(422, "Extracted text must contain between 1 and 200,000 characters.")
+        structured = extract_document(extracted)
         result = _tenant_store(request, principal).add_candidate_document(
-            candidate_id, protect_payload({"filename": filename, "text": extracted}),
+            candidate_id, protect_payload({
+                "filename": filename,
+                "text": extracted,
+                "structured": structured,
+            }),
             protect_payload({"data": base64.b64encode(data).decode("ascii")}), principal.subject,
             skills=indexed_skill_mentions(extracted),
         )
@@ -1116,6 +1135,31 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(422, "Use a limit of 1 to 100 and a nonnegative offset.")
         response.headers["Cache-Control"] = "no-store"
         return _tenant_store(request, principal).candidate_documents(candidate_id, limit, offset)
+
+    @app.get("/documents/{document_id}/extraction")
+    def document_extraction(
+        document_id: str, request: Request, response: Response,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = _tenant_store(request, principal).document_extraction(document_id)
+        if result is None:
+            raise HTTPException(404, "Document not found.")
+        return result
+
+    @app.post("/documents/{document_id}/extraction/review")
+    def review_document_extraction(
+        document_id: str, body: DocumentExtractionReview, request: Request,
+        principal: Principal = Depends(require_tenant_recruiter),
+    ) -> dict[str, Any]:
+        result = _tenant_store(request, principal).review_document_extraction(
+            document_id,
+            body.model_dump(),
+            principal.subject,
+        )
+        if result is None:
+            raise HTTPException(404, "Document not found.")
+        return result
 
     @app.get("/candidates/{candidate_id}/documents/search")
     def search_candidate_documents(

@@ -1551,9 +1551,77 @@ class RunStore:
                 CandidateDocument.candidate_id == candidate_id,
             ).order_by(CandidateDocument.created_at.desc(), CandidateDocument.document_id.desc())
               .limit(limit).offset(offset)).all()
-            return [{"document_id": row.document_id, "candidate_id": row.candidate_id,
-                     "created_at": row.created_at.isoformat(),
-                     "filename": unprotect_payload(row.content_encrypted)["filename"]} for row in rows]
+            results = []
+            for row in rows:
+                payload = unprotect_payload(row.content_encrypted)
+                results.append({
+                    "document_id": row.document_id,
+                    "candidate_id": row.candidate_id,
+                    "created_at": row.created_at.isoformat(),
+                    "filename": payload["filename"],
+                    "structured": payload.get("structured"),
+                })
+            return results
+
+    def document_extraction(self, document_id: str) -> dict[str, Any] | None:
+        from .privacy import unprotect_payload
+
+        with self._sessions() as session:
+            row = session.scalar(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.document_id == document_id,
+            ))
+            if row is None:
+                return None
+            payload = unprotect_payload(row.content_encrypted)
+            if payload.get("structured") is None:
+                from .document_processing import extract_document
+                payload["structured"] = extract_document(payload["text"])
+            return {
+                "document_id": row.document_id,
+                "filename": payload["filename"],
+                "created_at": row.created_at.isoformat(),
+                "structured": payload["structured"],
+            }
+
+    def review_document_extraction(
+        self, document_id: str, correction: dict[str, Any], actor_sub: str,
+    ) -> dict[str, Any] | None:
+        from .privacy import protect_payload, unprotect_payload
+
+        with self._sessions.begin() as session:
+            row = session.scalar(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.document_id == document_id,
+            ))
+            if row is None:
+                return None
+            payload = unprotect_payload(row.content_encrypted)
+            structured = payload.get("structured") or {}
+            structured.update({
+                "skills": correction["skills"],
+                "years_experience": correction["years_experience"],
+                "education": correction["education"],
+                "experience": correction["experience"],
+                "review_status": "reviewed",
+                "review": {
+                    "reviewed_by": actor_sub,
+                    "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                    "note": correction.get("note"),
+                },
+            })
+            payload["structured"] = structured
+            row.content_encrypted = protect_payload(payload)
+            self._add_event(session, actor_sub, "document.extraction_reviewed", None, {
+                "document_id": document_id,
+                "candidate_id": row.candidate_id,
+            })
+            return {
+                "document_id": row.document_id,
+                "filename": payload["filename"],
+                "created_at": row.created_at.isoformat(),
+                "structured": structured,
+            }
 
     def search_candidate_documents(self, candidate_id: str, query: str, limit: int) -> list[dict[str, Any]]:
         from .privacy import unprotect_payload

@@ -24,7 +24,21 @@ type CandidateProfile = {
   applications: (Application & { requisition_title: string })[];
 };
 type Interview = { interview_id: string; interviewer: string; starts_at: string; status: string; criteria: string[] };
-type Document = { document_id: string; filename: string; created_at: string };
+type Document = {
+  document_id: string;
+  filename: string;
+  created_at: string;
+  structured?: {
+    skills: string[];
+    years_experience: number;
+    education: { line: number; excerpt: string }[];
+    experience: { line: number; excerpt: string }[];
+    skills_evidence: { line: number; excerpt: string }[];
+    review_status: "needs_review" | "reviewed";
+    quality: { text_characters: number; evidence_count: number; warnings: string[] };
+    fairness: { identity_fields_excluded: boolean; protected_attributes_used: boolean; advisory_only: boolean };
+  };
+};
 type Workflow = {
   workflow_id: string;
   key: string;
@@ -433,7 +447,30 @@ export default function Workspace() {
       <div><h3>Pipeline stage</h3><form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
         await post(`/applications/${applicationId}/stage`, { stage_key: f.get("stage"), status: f.get("status"), reason: f.get("reason") || null }); await loadApplications();
       }, "Application updated."); }}><label>Stage<select name="stage" key={selected.application_id + selected.stage_key} defaultValue={selected.stage_key}>{allowedStages.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}</select></label><label>Status<select name="status" defaultValue={selected.status}>{["active", "withdrawn", "hired", "rejected"].map(s => <option key={s}>{s}</option>)}</select></label><label>Reason<input name="reason"/></label><button disabled={busy}>Update stage</button></form></div>
-      <div><h3>Documents</h3>{documents.map(d => <p className="item" key={d.document_id}><a href={`/api/recruiting/documents/${d.document_id}/download`}>{d.filename}</a></p>)}
+      <div><h3>Documents</h3>{documents.map(d => <div className="item" key={d.document_id}>
+        <a href={`/api/recruiting/documents/${d.document_id}/download`}>{d.filename}</a>
+        {d.structured && <div>
+          <span className="pill">{d.structured.review_status.replace("_", " ")}</span>
+          <p><strong>Skills:</strong> {d.structured.skills.join(", ") || "None detected"}</p>
+          <p><strong>Experience:</strong> {d.structured.years_experience} years</p>
+          {d.structured.skills_evidence.slice(0, 3).map((item, index) => <p className="muted" key={index}>Line {item.line}: {item.excerpt}</p>)}
+          {d.structured.quality.warnings.map(warning => <p className="muted" key={warning}>{warning}</p>)}
+          <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
+            await post(`/documents/${d.document_id}/extraction/review`, {
+              skills: String(f.get("skills")).split(",").map(skill => skill.trim()).filter(Boolean),
+              years_experience: Number(f.get("years")),
+              education: d.structured?.education ?? [],
+              experience: d.structured?.experience ?? [],
+              note: f.get("note") || null,
+            }); await loadDetails();
+          }, "Extraction reviewed."); }}>
+            <label>Corrected skills<input name="skills" defaultValue={d.structured.skills.join(", ")} /></label>
+            <label>Corrected years<input name="years" type="number" min="0" max="80" step="0.1" defaultValue={d.structured.years_experience} /></label>
+            <label>Review note<input name="note" maxLength={2000} /></label>
+            <button disabled={busy} className="secondary">Mark reviewed</button>
+          </form>
+        </div>}
+      </div>)}
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
         setMatches(await api<DocumentMatch[]>(`/candidates/${selected.candidate_id}/documents/search?q=${encodeURIComponent(String(f.get("query")))}`));
       }, "Search completed."); }}><label>Search saved text<input name="query" required maxLength={200}/></label><button disabled={busy}>Search documents</button></form>

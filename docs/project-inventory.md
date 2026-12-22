@@ -1,7 +1,7 @@
 # RecruitRAG project inventory
 
 **Snapshot:** 2026-12-22
-**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete; Phase 4 configurable pipeline implementation and acceptance checks are complete. This is not a production-readiness or compliance certification.
+**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete; Phase 4 configurable pipeline implementation and acceptance checks are complete; Phase 5 AI document processing implementation and acceptance checks are complete. This is not a production-readiness or compliance certification.
 
 ## Executive summary
 
@@ -19,8 +19,8 @@ The current product still includes the original blind resume-screening and Strea
 | API | FastAPI in `src/recruitrag/api.py`, with Pydantic request models and tenant-scoped API dependencies. | Recruiting routes and legacy screening routes coexist in a large API module; no versioned public API contract or generated frontend client is evident. |
 | Domain and persistence | SQLAlchemy models and `RunStore` in `src/recruitrag/storage.py`; Alembic revisions `0001` through `0015`. SQLite is used locally and in functional tests. Compose configures PostgreSQL 17 for deployment. | `RunStore` combines multiple domains. A production deployment and the full migration/rollback lifecycle have not been verified in this assessment. |
 | Tenant and identity | WorkOS AuthKit; verified OIDC issuer and client ID; verified-email self-service tenant creation; one-time email-bound invitations; admin role/status management; membership-validated tenant selection; PostgreSQL RLS and separate DB roles. The creator becomes the first admin. | Department/team/preferences, invitation email delivery, actual WorkOS tenant setup, and the real-user flow still need verification. A disposable PostgreSQL RLS test passes, but isolation coverage remains incomplete for every route, worker, export, and file path. |
-| Documents and search | Bounded PDF, DOCX, TXT, and Markdown parsing; encrypted candidate document payloads in the relational database; phrase and canonical-skill searches. | No S3-compatible object store, OCR, malware scanning, measured search/performance target, or storage lifecycle verification. |
-| AI and retrieval | Offline TF-IDF retrieval, skill matching, evidence excerpts, resume screening, and an optional OpenAI-backed model/embedding path. External AI is configurable and screening scores are documented as heuristic. | No complete provider-neutral structured-output interface for each planned AI task, document-reference evidence contract, prompt/model registry, representative quality/fairness evaluations, or consumption/quality metrics. |
+| Documents and search | Bounded PDF, DOCX, TXT, and Markdown parsing; source-linked structured extraction; identity-excluded fairness metadata; encrypted payloads; extraction review/correction; phrase and canonical-skill searches. | No S3-compatible object store, OCR, malware scanning, measured extraction quality, or storage lifecycle verification. |
+| AI and retrieval | Offline TF-IDF retrieval, skill matching, evidence excerpts, resume screening, structured document extraction, and an optional OpenAI-backed model/embedding path. External AI is configurable and screening scores are documented as heuristic. | No complete provider-neutral structured-output interface for every planned AI task, prompt/model registry, production-size representative evaluation set, or consumption/quality metrics. |
 | Workflow and background work | Requisition approval, configurable ordered pipeline stages, stage changes, tasks, offers, interview records, a database-backed job queue, retries, and manual retry endpoint. | No Temporal engine, organization-configurable triggers/conditions, full pause/cancel/recovery semantics, recruiter exception inbox, or end-to-end proof of external-action idempotency. |
 | Integrations | Calendar-event file generation and application import/export endpoints with external-reference deduplication. | No live calendar synchronization, ATS connector, email delivery, job-board publication, or HRIS/onboarding connector. |
 | Deployment | Docker images and Compose services for PostgreSQL, migrations, API, retention, optional worker, admin CLI, legacy Streamlit web, and optional Next.js workspace. | Current Compose is a self-hosted reference setup, not the managed hosting/deployment architecture in the product blueprint. No infrastructure-as-code, managed secret integration, or verified production backup/restore run is present. |
@@ -46,7 +46,7 @@ The current product still includes the original blind resume-screening and Strea
 
 Verified in this assessment:
 
-- `uv run pytest -q`: **53 passed, 1 skipped**.
+- `uv run pytest -q`: **54 passed, 1 skipped**.
 - `uv run alembic heads`: one migration head, **`20261221_0015`**.
 - The complete Alembic chain upgrades successfully on temporary SQLite and on disposable PostgreSQL 17.
 - `scripts/run_postgres_rls.ps1` passed: application role restrictions, tenant-scoped reads, empty no-context reads, rejected cross-tenant writes, self-service organization creation, and email-bound single-use invitation acceptance.
@@ -57,6 +57,7 @@ Verified in this assessment:
 - Public browser journey: careers listing and job details load; first application returns a confirmation; a case-variant repeat submission returns the existing reference with a duplicate-specific confirmation and does not add another application.
 - Focused API tests verify candidate deduplication across roles, profile/application history, document persistence, encrypted identity, consent enforcement, and invalid resume rejection.
 - Focused workflow tests verify custom stage ordering, allowed transitions, terminal outcomes, and rejection of unconfigured application moves.
+- Focused document-processing tests verify source-line evidence, structured extraction, extraction review/correction, and identity-excluded fairness metadata.
 - The test output reported a Starlette/httpx deprecation warning.
 - Focused organization/OIDC tests cover verified identity onboarding, email-bound single-use invitations, expiry, member role changes, last-admin protection, and WorkOS `client_id` validation.
 
@@ -82,4 +83,4 @@ Do not treat the repository as ready for real customer or applicant data until t
 
 ## Next phase
 
-Proceed to **Phase 5: AI document processing**. Live WorkOS login and the signed-in workspace journey remain an external Phase 2 verification gate. Workflow trigger orchestration and role-specific transition approvals are deferred to later workflow and governance work; do not treat those controls as complete or use the system with real customer/applicant data until verified.
+Proceed to **Phase 6: Workflow automation**. Live WorkOS login and the signed-in workspace journey remain an external Phase 2 verification gate. Production-size AI quality/fairness evaluation and every data-path tenant-isolation review remain launch gates; do not treat those controls as complete or use the system with real customer/applicant data until verified.
