@@ -424,6 +424,35 @@ class ExternalApplication(Base):
     application_id: Mapped[str] = mapped_column(String(36))
 
 
+class IntegrationConnector(Base):
+    __tablename__ = "integration_connectors"
+    connector_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    provider: Mapped[str] = mapped_column(String(100))
+    kind: Mapped[str] = mapped_column(String(20))
+    external_account: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20))
+    sync_cursor: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class IntegrationSyncRun(Base):
+    __tablename__ = "integration_sync_runs"
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    connector_id: Mapped[str] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(20))
+    reconciled_count: Mapped[int] = mapped_column(Integer, default=0)
+    imported_count: Mapped[int] = mapped_column(Integer, default=0)
+    exported_count: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class PilotFeedback(Base):
     __tablename__ = "pilot_feedback"
     feedback_id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -2082,6 +2111,149 @@ class RunStore:
             self._add_event(session, actor_sub, "application.imported", None,
                             {"application_id": application.application_id, "provider": provider})
             return {**self._application_dict(application), "duplicate": duplicate}
+
+    def create_connector(self, provider: str, kind: str, external_account: str,
+                         actor_sub: str) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            existing = session.scalar(select(IntegrationConnector).where(
+                IntegrationConnector.tenant_id == self.organization_id,
+                IntegrationConnector.provider == provider,
+                IntegrationConnector.external_account == external_account,
+            ))
+            if existing is not None:
+                if existing.status == "disabled":
+                    existing.status = "active"
+                    existing.kind = kind
+                    existing.updated_at = now
+                self._add_event(session, actor_sub, "integration.connector_reactivated" if existing.status == "active"
+                                else "integration.connector_updated", None, {"connector_id": existing.connector_id})
+                return self._connector_dict(existing)
+            row = IntegrationConnector(
+                connector_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                provider=provider,
+                kind=kind,
+                external_account=external_account,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            self._add_event(session, actor_sub, "integration.connector_created", None,
+                            {"connector_id": row.connector_id, "provider": provider, "kind": kind})
+            return self._connector_dict(row)
+
+    def list_connectors(self) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(IntegrationConnector).where(
+                IntegrationConnector.tenant_id == self.organization_id,
+            ).order_by(IntegrationConnector.created_at.desc())).all()
+            return [self._connector_dict(row) for row in rows]
+
+    def disable_connector(self, connector_id: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(IntegrationConnector).where(
+                IntegrationConnector.tenant_id == self.organization_id,
+                IntegrationConnector.connector_id == connector_id,
+            ))
+            if row is None:
+                return None
+            row.status = "disabled"
+            row.updated_at = datetime.now(timezone.utc)
+            self._add_event(session, actor_sub, "integration.connector_disabled", None,
+                            {"connector_id": connector_id})
+            return self._connector_dict(row)
+
+    def run_connector_sync(self, connector_id: str, actor_sub: str) -> dict[str, Any] | None:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            connector = session.scalar(select(IntegrationConnector).where(
+                IntegrationConnector.tenant_id == self.organization_id,
+                IntegrationConnector.connector_id == connector_id,
+            ))
+            if connector is None:
+                return None
+            run = IntegrationSyncRun(
+                run_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                connector_id=connector_id,
+                status="running",
+                reconciled_count=0,
+                imported_count=0,
+                exported_count=0,
+                started_at=now,
+            )
+            session.add(run)
+            session.flush()
+            if connector.status != "active":
+                run.status = "failed"
+                run.error = "Connector is not active."
+                run.completed_at = datetime.now(timezone.utc)
+                connector.last_error = run.error
+                connector.updated_at = run.completed_at
+            else:
+                references = session.scalars(select(ExternalApplication).where(
+                    ExternalApplication.tenant_id == self.organization_id,
+                    ExternalApplication.provider == connector.provider,
+                )).all()
+                application_ids = {reference.application_id for reference in references}
+                reconciled = len(application_ids)
+                exported_query = select(func.count(Application.application_id)).where(
+                    Application.tenant_id == self.organization_id,
+                )
+                if connector.last_sync_at:
+                    exported_query = exported_query.where(Application.updated_at >= connector.last_sync_at)
+                exported = session.scalar(exported_query) or 0
+                run.reconciled_count = reconciled
+                run.exported_count = int(exported)
+                run.status = "completed"
+                run.completed_at = datetime.now(timezone.utc)
+                connector.sync_cursor = run.completed_at.isoformat()
+                connector.last_sync_at = run.completed_at
+                connector.last_error = None
+                connector.updated_at = run.completed_at
+            self._add_event(session, actor_sub, "integration.sync_completed" if run.status == "completed"
+                            else "integration.sync_failed", None,
+                            {"connector_id": connector_id, "run_id": run.run_id, "status": run.status})
+            return self._sync_run_dict(run)
+
+    def list_connector_syncs(self, connector_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(IntegrationSyncRun).where(
+                IntegrationSyncRun.tenant_id == self.organization_id,
+                IntegrationSyncRun.connector_id == connector_id,
+            ).order_by(IntegrationSyncRun.started_at.desc())).all()
+            return [self._sync_run_dict(row) for row in rows]
+
+    @staticmethod
+    def _connector_dict(row: IntegrationConnector) -> dict[str, Any]:
+        return {
+            "connector_id": row.connector_id,
+            "provider": row.provider,
+            "kind": row.kind,
+            "external_account": row.external_account,
+            "status": row.status,
+            "sync_cursor": row.sync_cursor,
+            "last_sync_at": row.last_sync_at.isoformat() if row.last_sync_at else None,
+            "last_error": row.last_error,
+            "created_at": row.created_at.isoformat(),
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    @staticmethod
+    def _sync_run_dict(row: IntegrationSyncRun) -> dict[str, Any]:
+        return {
+            "run_id": row.run_id,
+            "connector_id": row.connector_id,
+            "status": row.status,
+            "reconciled_count": row.reconciled_count,
+            "imported_count": row.imported_count,
+            "exported_count": row.exported_count,
+            "error": row.error,
+            "started_at": row.started_at.isoformat(),
+            "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        }
 
     def export_applications(self, updated_since: datetime, limit: int, offset: int) -> list[dict[str, Any]]:
         with self._sessions() as session:

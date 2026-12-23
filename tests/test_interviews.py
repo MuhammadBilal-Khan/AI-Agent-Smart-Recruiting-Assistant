@@ -86,5 +86,20 @@ def test_interview_lifecycle():
             communication_id = communication.json()["communication_id"]
             assert client.get(communications_path).json()[0]["communication_id"] == communication_id
             assert client.get(f"/communications/{communication_id}/body").json()["body"] == "Thank you for speaking with us."
+            connector = client.post("/integrations/connectors", json={
+                "provider": "example_ats",
+                "kind": "ats",
+                "external_account": "example-production",
+            })
+            assert connector.status_code == 201, connector.text
+            connector_id = connector.json()["connector_id"]
+            sync = client.post(f"/integrations/connectors/{connector_id}/sync")
+            assert sync.status_code == 200, sync.text
+            assert sync.json()["status"] == "completed"
+            assert client.get(f"/integrations/connectors/{connector_id}/sync-runs").json()[0]["run_id"] == sync.json()["run_id"]
+            disabled = client.post(f"/integrations/connectors/{connector_id}/disable")
+            assert disabled.status_code == 200 and disabled.json()["status"] == "disabled"
+            failed_sync = client.post(f"/integrations/connectors/{connector_id}/sync")
+            assert failed_sync.status_code == 200 and failed_sync.json()["status"] == "failed"
     finally:
         store.engine.dispose()

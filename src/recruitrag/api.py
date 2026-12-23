@@ -154,6 +154,12 @@ class ExternalApplicationCreate(BaseModel):
     email: str = Field(min_length=3, max_length=320)
 
 
+class ConnectorCreate(BaseModel):
+    provider: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9_-]+$")
+    kind: Literal["ats", "calendar"]
+    external_account: str = Field(min_length=1, max_length=200)
+
+
 class PilotFeedbackCreate(BaseModel):
     category: Literal["bug", "usability", "suggestion"]
     priority: Literal["normal", "high", "blocker"] = "normal"
@@ -912,6 +918,41 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         if updated_since.utcoffset() is None or not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(422, "Use a timestamp with a time zone, limit 1 to 100 and nonnegative offset.")
         return _tenant_store(request, principal).export_applications(updated_since.astimezone(timezone.utc), limit, offset)
+
+    @app.post("/integrations/connectors", status_code=201)
+    def create_connector(body: ConnectorCreate, request: Request,
+                         principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        if not body.external_account.strip():
+            raise HTTPException(422, "External account cannot be blank.")
+        return _tenant_store(request, principal).create_connector(
+            body.provider, body.kind, body.external_account.strip(), principal.subject,
+        )
+
+    @app.get("/integrations/connectors")
+    def list_connectors(request: Request,
+                        principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_connectors()
+
+    @app.post("/integrations/connectors/{connector_id}/disable")
+    def disable_connector(connector_id: str, request: Request,
+                          principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        result = _tenant_store(request, principal).disable_connector(connector_id, principal.subject)
+        if result is None:
+            raise HTTPException(404, "Connector not found.")
+        return result
+
+    @app.post("/integrations/connectors/{connector_id}/sync")
+    def run_connector_sync(connector_id: str, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        result = _tenant_store(request, principal).run_connector_sync(connector_id, principal.subject)
+        if result is None:
+            raise HTTPException(404, "Connector not found.")
+        return result
+
+    @app.get("/integrations/connectors/{connector_id}/sync-runs")
+    def list_connector_syncs(connector_id: str, request: Request,
+                             principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_connector_syncs(connector_id)
 
     @app.post("/integrations/applications")
     def import_application(body: ExternalApplicationCreate, request: Request,

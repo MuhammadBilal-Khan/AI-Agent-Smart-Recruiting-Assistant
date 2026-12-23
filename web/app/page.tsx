@@ -60,6 +60,7 @@ type AutomationRule = {
   action: { type: string; title: string; due_in_hours: number };
 };
 type PilotFeedback = { feedback_id: string; category: string; priority: string; description: string; status: string };
+type Connector = { connector_id: string; provider: string; kind: "ats" | "calendar"; external_account: string; status: string; last_sync_at?: string | null; last_error?: string | null };
 type DocumentMatch = { document_id: string; filename: string; excerpt: string };
 type Scorecard = { ratings: Record<string, number>; notes: string };
 type Section = "Overview" | "Requisitions" | "Candidates" | "Applications" | "Operations" | "Pilot feedback";
@@ -120,6 +121,7 @@ export default function Workspace() {
   const [communications, setCommunications] = useState<Communication[]>([]);
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [automationRules, setAutomationRules] = useState<AutomationRule[] | null>(null);
+  const [connectors, setConnectors] = useState<Connector[] | null>(null);
   const [usage, setUsage] = useState<Record<string, number> | null>(null);
   const [pilotFeedback, setPilotFeedback] = useState<PilotFeedback[] | null>(null);
   const [matches, setMatches] = useState<DocumentMatch[] | null>(null);
@@ -166,6 +168,7 @@ export default function Workspace() {
       setOffers([]);
       setCommunications([]);
       setJobs(null);
+      setConnectors(null);
       setUsage(null);
       setPilotFeedback(null);
       setMatches(null);
@@ -341,12 +344,13 @@ export default function Workspace() {
       </section>
     </>}
     {section === "Operations" && <section className="card"><div className="row"><h2>Operations</h2><button className="secondary" disabled={busy} onClick={() => void action(async () => {
-      const [j, u, r] = await Promise.all([
+      const [j, u, r, c] = await Promise.all([
         api<Job[]>("/jobs"),
         api<{ counts: Record<string, number> }>("/usage"),
         api<AutomationRule[]>("/automation/rules"),
+        api<Connector[]>("/integrations/connectors"),
       ]);
-      setJobs(j); setUsage(u.counts); setAutomationRules(r);
+      setJobs(j); setUsage(u.counts); setAutomationRules(r); setConnectors(c);
     }, "Operations updated.")}>Load admin overview</button></div>
       {usage && <p className="muted">This month · {Object.entries(usage).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>}
       <h3>Workflow automation rules</h3>
@@ -371,6 +375,23 @@ export default function Workspace() {
         <label>Task title<input name="title" required maxLength={200} /></label>
         <label>Due in hours<input name="hours" type="number" min="0" max="8760" defaultValue="24" /></label>
         <button disabled={busy}>Publish rule</button>
+      </form>
+      <h3>Integration connectors</h3>
+      {connectors?.map(connector => <div className="item row" key={connector.connector_id}>
+        <strong>{connector.provider}</strong>
+        <span className="pill">{connector.kind} · {connector.status}</span>
+        <span className="muted">{connector.external_account}{connector.last_sync_at ? ` · synced ${new Date(connector.last_sync_at).toLocaleString()}` : ""}</span>
+        {connector.status === "active" && <><button className="secondary" disabled={busy} onClick={() => void action(async () => { await post(`/integrations/connectors/${connector.connector_id}/sync`, {}); setConnectors(await api<Connector[]>("/integrations/connectors")); }, "Connector sync completed.")}>Sync</button>
+        <button className="secondary" disabled={busy} onClick={() => void action(async () => { await post(`/integrations/connectors/${connector.connector_id}/disable`, {}); setConnectors(await api<Connector[]>("/integrations/connectors")); }, "Connector disabled.")}>Disable</button></>}
+      </div>)}
+      <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
+        await post("/integrations/connectors", { provider: f.get("provider"), kind: f.get("kind"), external_account: f.get("account") });
+        setConnectors(await api<Connector[]>("/integrations/connectors"));
+      }, "Connector created."); }}>
+        <label>Provider<input name="provider" required pattern="[a-z0-9_-]+" maxLength={100}/></label>
+        <label>Kind<select name="kind"><option value="ats">ATS</option><option value="calendar">Calendar</option></select></label>
+        <label>External account<input name="account" required maxLength={200}/></label>
+        <button disabled={busy}>Add connector</button>
       </form>
       {jobs?.map(j => <div className="item row" key={j.job_id}><span>{j.kind}</span><span className="pill">{j.status} · {j.attempts} attempts</span>
         {j.last_error && <span className="muted">{j.last_error}</span>}
