@@ -49,6 +49,7 @@ type Workflow = {
 type Approval = { approval_id: string; status: string };
 type Task = { task_id: string; title: string; due_at: string; status: string; reminded_at?: string };
 type Offer = { offer_id: string; status: string };
+type Communication = { communication_id: string; channel: "email" | "in_app"; subject: string; status: string; created_at: string };
 type Job = { job_id: string; kind: string; status: string; attempts: number; last_error?: string };
 type AutomationRule = {
   rule_id: string;
@@ -116,6 +117,7 @@ export default function Workspace() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [offers, setOffers] = useState<Offer[]>([]);
+  const [communications, setCommunications] = useState<Communication[]>([]);
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [automationRules, setAutomationRules] = useState<AutomationRule[] | null>(null);
   const [usage, setUsage] = useState<Record<string, number> | null>(null);
@@ -162,6 +164,7 @@ export default function Workspace() {
       setApprovals([]);
       setTasks([]);
       setOffers([]);
+      setCommunications([]);
       setJobs(null);
       setUsage(null);
       setPilotFeedback(null);
@@ -257,10 +260,10 @@ export default function Workspace() {
   const loadApplications = async () => { if (roleId) setApplications(await api<Application[]>(`/requisitions/${roleId}/applications`)); };
   const loadDetails = useCallback(async () => {
     if (!applicationId || !selected) return;
-    const [i, d, t, o] = await Promise.all([api<Interview[]>(`/applications/${applicationId}/interviews`), api<Document[]>(`/candidates/${selected.candidate_id}/documents`), api<Task[]>(`/applications/${applicationId}/tasks`), api<Offer[]>(`/applications/${applicationId}/offers`)]);
-    setInterviews(i); setDocuments(d); setTasks(t); setOffers(o);
+    const [i, d, t, o, c] = await Promise.all([api<Interview[]>(`/applications/${applicationId}/interviews`), api<Document[]>(`/candidates/${selected.candidate_id}/documents`), api<Task[]>(`/applications/${applicationId}/tasks`), api<Offer[]>(`/applications/${applicationId}/offers`), api<Communication[]>(`/applications/${applicationId}/communications`)]);
+    setInterviews(i); setDocuments(d); setTasks(t); setOffers(o); setCommunications(c);
   }, [applicationId, selected?.candidate_id]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { setInterviews([]); setDocuments([]); setTasks([]); setOffers([]); setMatches(null); setIdentity(null); setScorecards({}); setOfferTerms({}); loadDetails().catch(e => setError(e.message)); }, [loadDetails]);
+  useEffect(() => { setInterviews([]); setDocuments([]); setTasks([]); setOffers([]); setCommunications([]); setMatches(null); setIdentity(null); setScorecards({}); setOfferTerms({}); loadDetails().catch(e => setError(e.message)); }, [loadDetails]);
 
   async function action(fn: () => Promise<void>, message: string) {
     setBusy(true); setError(""); setNotice("");
@@ -480,6 +483,13 @@ export default function Workspace() {
         {o.status === "draft" && <button disabled={busy} onClick={() => void action(async () => { await post(`/offers/${o.offer_id}/approve`, {}); await loadDetails(); }, "Offer approved.")}>Approve</button>}
         {o.status === "approved" && ["accepted", "declined", "withdrawn"].map(status => <button key={status} className="secondary" disabled={busy} onClick={() => void action(async () => { await post(`/offers/${o.offer_id}/outcome`, { status }); await loadDetails(); }, "Outcome recorded.")}>{status}</button>)}</div>)}
         <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/applications/${applicationId}/offers`, { terms: f.get("terms") }); await loadDetails(); }, "Offer draft created."); }}><label>Offer terms<textarea name="terms" required/></label><button disabled={busy}>Draft offer</button></form></div>
+      <div><h3>Candidate communications</h3>{communications.map(c => <div className="item" key={c.communication_id}><strong>{c.subject}</strong><p className="muted">{c.channel} · {c.status}</p><button className="secondary" disabled={busy} onClick={() => void action(async () => {
+        const result = await api<{ body: string }>(`/communications/${c.communication_id}/body`);
+        setNotice(result.body);
+      }, "Communication loaded.")}>View draft</button></div>)}
+        <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/applications/${applicationId}/communications`, { channel: f.get("channel"), subject: f.get("subject"), body: f.get("body") }); await loadDetails(); }, "Communication draft created."); }}>
+          <label>Channel<select name="channel"><option value="email">Email</option><option value="in_app">In-app</option></select></label><label>Subject<input name="subject" required maxLength={200}/></label><label>Body<textarea name="body" required maxLength={10000}/></label><button disabled={busy}>Create draft</button>
+        </form></div>
       <div><h3>Recruiter tasks</h3>{tasks.map(t => <div className="item" key={t.task_id}><strong>{t.title}</strong><p className="muted">{new Date(t.due_at).toLocaleString()} · {t.status}</p>{t.status === "open" && <button className="secondary" disabled={busy} onClick={() => void action(async () => { await post(`/tasks/${t.task_id}/status`, { status: "completed" }); await loadDetails(); }, "Task completed.")}>Complete</button>}</div>)}
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/applications/${applicationId}/tasks`, { title: f.get("title"), due_at: new Date(String(f.get("due"))).toISOString() }); await loadDetails(); }, "Task created."); }}><label>Task title<input name="title" required/></label><label>Due time<input name="due" type="datetime-local" required/></label><button disabled={busy}>Add task</button></form></div>
       <div><h3>Pipeline stage</h3><form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
@@ -520,6 +530,9 @@ export default function Workspace() {
           const result = await api<Scorecard>(`/interviews/${i.interview_id}/feedback`); setScorecards(old => ({ ...old, [i.interview_id]: result }));
         }, "Scorecard loaded.")}>View scorecard</button>{scorecards[i.interview_id] && <><p>{Object.entries(scorecards[i.interview_id].ratings).map(([key, value]) => `${key} ${value}/5`).join(" · ")}</p><p>{scorecards[i.interview_id].notes}</p></>}</>}
         {i.status === "scheduled" && <><button className="secondary" disabled={busy} onClick={() => void action(async () => { await post(`/interviews/${i.interview_id}/cancel`, {}); await loadDetails(); }, "Interview cancelled.")}>Cancel</button>
+        <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/interviews/${i.interview_id}/reschedule`, { starts_at: new Date(String(f.get("start"))).toISOString(), ends_at: new Date(String(f.get("end"))).toISOString() }); await loadDetails(); }, "Interview rescheduled."); }}>
+          <label>New start<input name="start" type="datetime-local" required/></label><label>New end<input name="end" type="datetime-local" required/></label><button className="secondary" disabled={busy}>Reschedule</button>
+        </form>
         <form className="stack" onSubmit={e => { const f = form(e); void action(async () => { await post(`/interviews/${i.interview_id}/feedback`, { ratings: Object.fromEntries(i.criteria.map((c, n) => [c, Number(f.get(`rating${n}`))])), notes: f.get("notes") }); await loadDetails(); }, "Feedback saved."); }}>
           {i.criteria.map((c, n) => <label key={c}>{c}<input name={`rating${n}`} type="number" min="1" max="5" required/></label>)}<label>Notes<textarea name="notes" required/></label><button disabled={busy}>Save scorecard</button></form></>}</div>)}
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {

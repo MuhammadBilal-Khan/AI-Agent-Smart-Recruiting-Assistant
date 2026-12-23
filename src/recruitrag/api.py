@@ -104,6 +104,11 @@ class InterviewCreate(BaseModel):
     criteria: list[str] = Field(min_length=1, max_length=30)
 
 
+class InterviewReschedule(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+
+
 class FeedbackCreate(BaseModel):
     ratings: dict[str, int] = Field(min_length=1, max_length=30)
     notes: str = Field(min_length=1, max_length=5000)
@@ -133,6 +138,12 @@ class OfferCreate(BaseModel):
 
 class OfferOutcome(BaseModel):
     status: Literal["accepted", "declined", "withdrawn"]
+
+
+class CommunicationCreate(BaseModel):
+    channel: Literal["email", "in_app"]
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=10000)
 
 
 class ExternalApplicationCreate(BaseModel):
@@ -993,6 +1004,33 @@ def create_app(store: RunStore | None = None) -> FastAPI:
                     principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
         return _tenant_store(request, principal).list_offers(application_id)
 
+    @app.post("/applications/{application_id}/communications", status_code=201)
+    def create_communication(application_id: str, body: CommunicationCreate, request: Request,
+                             principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if not body.subject.strip() or not body.body.strip():
+            raise HTTPException(422, "Provide a subject and body.")
+        result = _tenant_store(request, principal).create_communication(
+            application_id, body.channel, body.subject.strip(),
+            protect_payload({"body": body.body.strip()}), principal.subject,
+        )
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return result
+
+    @app.get("/applications/{application_id}/communications")
+    def list_communications(application_id: str, request: Request,
+                            principal: Principal = Depends(require_tenant_recruiter)) -> list[dict[str, Any]]:
+        return _tenant_store(request, principal).list_communications(application_id)
+
+    @app.get("/communications/{communication_id}/body")
+    def view_communication_body(communication_id: str, request: Request, response: Response,
+                                principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        body = _tenant_store(request, principal).communication_body(communication_id, principal.subject)
+        if body is None:
+            raise HTTPException(404, "Communication not found.")
+        return unprotect_payload(body)
+
     @app.get("/offers/{offer_id}/terms")
     def view_offer_terms(offer_id: str, request: Request, response: Response,
                          principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
@@ -1079,6 +1117,24 @@ def create_app(store: RunStore | None = None) -> FastAPI:
                          principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
         try:
             result = _tenant_store(request, principal).cancel_interview(interview_id, principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if result is None:
+            raise HTTPException(404, "Interview not found.")
+        return result
+
+    @app.post("/interviews/{interview_id}/reschedule")
+    def reschedule_interview(interview_id: str, body: InterviewReschedule, request: Request,
+                             principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        if body.starts_at.utcoffset() is None or body.ends_at.utcoffset() is None:
+            raise HTTPException(422, "Provide times with time zones.")
+        if body.ends_at <= body.starts_at:
+            raise HTTPException(422, "The interview must end after it starts.")
+        try:
+            result = _tenant_store(request, principal).reschedule_interview(
+                interview_id, body.starts_at.astimezone(timezone.utc),
+                body.ends_at.astimezone(timezone.utc), principal.subject,
+            )
         except RequisitionConflict as error:
             raise HTTPException(409, str(error)) from error
         if result is None:

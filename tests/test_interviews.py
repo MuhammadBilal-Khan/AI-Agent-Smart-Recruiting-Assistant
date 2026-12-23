@@ -42,9 +42,17 @@ def test_interview_lifecycle():
             response = client.post(path, json=body)
             assert response.status_code == 201, response.text
             interview_id = response.json()["interview_id"]
+            rescheduled = client.post(f"/interviews/{interview_id}/reschedule", json={
+                "starts_at": (now + timedelta(days=2)).isoformat(),
+                "ends_at": (now + timedelta(days=2, hours=1)).isoformat(),
+            })
+            assert rescheduled.status_code == 200, rescheduled.text
+            assert "T" in rescheduled.json()["starts_at"]
             calendar = client.get(f"/interviews/{interview_id}/calendar")
             assert calendar.status_code == 200 and "BEGIN:VCALENDAR" in calendar.text
-            assert client.post(path, json=body).status_code == 409
+            duplicate = {"interviewer": "Alex", "starts_at": (now + timedelta(days=2)).isoformat(),
+                         "ends_at": (now + timedelta(days=2, hours=1)).isoformat(), "criteria": ["Python", "Design"]}
+            assert client.post(path, json=duplicate).status_code == 409
             assert len(client.get(path).json()) == 1
             feedback_path = f"/interviews/{interview_id}/feedback"
             assert client.post(feedback_path, json={"ratings": {"Python": 4}, "notes": "Review"}).status_code == 409
@@ -70,5 +78,13 @@ def test_interview_lifecycle():
             assert client.post(f"/offers/{offer_id}/approve").json()["status"] == "approved"
             assert client.post(f"/offers/{offer_id}/outcome", json={"status": "accepted"}).json()["status"] == "accepted"
             assert any(t["title"] == "Prepare onboarding handoff" for t in client.get(tasks_path).json())
+            communications_path = f"/applications/{application['application_id']}/communications"
+            communication = client.post(communications_path, json={
+                "channel": "email", "subject": "Interview follow-up", "body": "Thank you for speaking with us.",
+            })
+            assert communication.status_code == 201, communication.text
+            communication_id = communication.json()["communication_id"]
+            assert client.get(communications_path).json()[0]["communication_id"] == communication_id
+            assert client.get(f"/communications/{communication_id}/body").json()["body"] == "Thank you for speaking with us."
     finally:
         store.engine.dispose()

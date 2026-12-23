@@ -343,6 +343,25 @@ class InterviewFeedback(Base):
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class CandidateCommunication(Base):
+    __tablename__ = "candidate_communications"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_communication_tenant_application",
+    ),)
+
+    communication_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    application_id: Mapped[str] = mapped_column(String(36), index=True)
+    channel: Mapped[str] = mapped_column(String(20))
+    subject: Mapped[str] = mapped_column(String(200))
+    body_encrypted: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20))
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class RecruitingTask(Base):
     __tablename__ = "recruiting_tasks"
     __table_args__ = (ForeignKeyConstraint(
@@ -1831,6 +1850,32 @@ class RunStore:
             self._add_event(session, actor_sub, "interview.cancelled", None, {"interview_id": interview_id})
             return self._interview_dict(row)
 
+    def reschedule_interview(self, interview_id: str, starts_at: datetime, ends_at: datetime,
+                             actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(Interview).where(
+                Interview.tenant_id == self.organization_id,
+                Interview.interview_id == interview_id,
+            ))
+            if row is None:
+                return None
+            if row.status != "scheduled":
+                raise RequisitionConflict("Only scheduled interviews can be rescheduled.")
+            overlap = session.scalar(select(Interview.interview_id).where(
+                Interview.tenant_id == self.organization_id,
+                Interview.status == "scheduled",
+                Interview.interview_id != interview_id,
+                Interview.starts_at < ends_at,
+                Interview.ends_at > starts_at,
+                (Interview.interviewer == row.interviewer) | (Interview.application_id == row.application_id),
+            ))
+            if overlap:
+                raise RequisitionConflict("The interviewer or application already has an overlapping interview.")
+            row.starts_at = starts_at
+            row.ends_at = ends_at
+            self._add_event(session, actor_sub, "interview.rescheduled", None, {"interview_id": interview_id})
+            return self._interview_dict(row)
+
     def record_interview_feedback(self, interview_id: str, ratings: dict[str, int], notes: str,
                                   actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
@@ -2147,6 +2192,64 @@ class RunStore:
             rows = session.scalars(select(Offer).where(Offer.tenant_id == self.organization_id,
                 Offer.application_id == application_id).order_by(Offer.created_at.desc())).all()
             return [self._offer_dict(row) for row in rows]
+
+    def create_communication(self, application_id: str, channel: str, subject: str,
+                             body: str, actor_sub: str) -> dict[str, Any] | None:
+        with self._sessions.begin() as session:
+            application = session.scalar(select(Application.application_id).where(
+                Application.tenant_id == self.organization_id,
+                Application.application_id == application_id,
+            ))
+            if application is None:
+                return None
+            now = datetime.now(timezone.utc)
+            row = CandidateCommunication(
+                communication_id=uuid.uuid4().hex,
+                tenant_id=self.organization_id,
+                application_id=application_id,
+                channel=channel,
+                subject=subject,
+                body_encrypted=body,
+                status="draft",
+                created_by=actor_sub,
+                created_at=now,
+            )
+            session.add(row)
+            self._add_event(session, actor_sub, "communication.draft_created", None,
+                            {"communication_id": row.communication_id, "channel": channel})
+            return self._communication_dict(row)
+
+    def list_communications(self, application_id: str) -> list[dict[str, Any]]:
+        with self._sessions() as session:
+            rows = session.scalars(select(CandidateCommunication).where(
+                CandidateCommunication.tenant_id == self.organization_id,
+                CandidateCommunication.application_id == application_id,
+            ).order_by(CandidateCommunication.created_at.desc())).all()
+            return [self._communication_dict(row) for row in rows]
+
+    def communication_body(self, communication_id: str, actor_sub: str) -> str | None:
+        with self._sessions.begin() as session:
+            row = session.scalar(select(CandidateCommunication).where(
+                CandidateCommunication.tenant_id == self.organization_id,
+                CandidateCommunication.communication_id == communication_id,
+            ))
+            if row is None:
+                return None
+            self._add_event(session, actor_sub, "communication.body_viewed", None,
+                            {"communication_id": communication_id})
+            return row.body_encrypted
+
+    @staticmethod
+    def _communication_dict(row: CandidateCommunication) -> dict[str, Any]:
+        return {
+            "communication_id": row.communication_id,
+            "application_id": row.application_id,
+            "channel": row.channel,
+            "subject": row.subject,
+            "status": row.status,
+            "created_at": row.created_at.isoformat(),
+            "sent_at": row.sent_at.isoformat() if row.sent_at else None,
+        }
 
     def offer_terms(self, offer_id: str, actor_sub: str) -> str | None:
         with self._sessions.begin() as session:
