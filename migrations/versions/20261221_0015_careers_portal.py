@@ -48,6 +48,10 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         op.execute("GRANT UPDATE (description, employment_type, public_slug, published_at, updated_at) ON public.requisitions TO recruitrag_app")
+        op.execute(
+            "GRANT UPDATE (identity_encrypted, identity_key_hash, deleted_at) "
+            "ON public.candidate_records TO recruitrag_app"
+        )
         for table_name in ("candidate_documents", "document_skills"):
             op.execute(f'ALTER TABLE public."{table_name}" ENABLE ROW LEVEL SECURITY')
             op.execute(
@@ -61,6 +65,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        op.execute(
+            "REVOKE UPDATE (identity_encrypted, identity_key_hash, deleted_at) "
+            "ON public.candidate_records FROM recruitrag_app"
+        )
         for table_name in ("document_skills", "candidate_documents"):
             op.execute(f'DROP POLICY IF EXISTS tenant_isolation ON public."{table_name}"')
             op.execute(f'ALTER TABLE public."{table_name}" DISABLE ROW LEVEL SECURITY')

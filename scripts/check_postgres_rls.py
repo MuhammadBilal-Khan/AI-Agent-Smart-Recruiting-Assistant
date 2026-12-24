@@ -265,12 +265,15 @@ def main() -> None:
             )
             assert document
             with scoped._sessions() as session:
-                assert session.scalars(select(CandidateDocument).where(
+                documents = session.scalars(select(CandidateDocument).where(
                     CandidateDocument.document_id == document["document_id"],
-                )).one()
-                assert session.scalars(select(DocumentSkill).where(
+                )).all()
+                assert len(documents) == 1
+                assert documents[0].tenant_id == tenant_id
+                skills = session.scalars(select(DocumentSkill).where(
                     DocumentSkill.document_id == document["document_id"],
-                )).one()
+                )).all()
+                assert {skill.skill for skill in skills} == {"Python", "__literal_v1__"}
 
         candidate_identity = {"name": "Synthetic Applicant", "email": "applicant@example.invalid", "phone": None}
         created_application = app_store.for_tenant(tenant_a).create_application(
@@ -285,7 +288,8 @@ def main() -> None:
             privacy_notice_version="recruitment-v1",
         )
         listed_applications = app_store.for_tenant(tenant_a).list_applications(tenant_a_requisition, subject_a)
-        assert listed_applications and created_application in listed_applications
+        assert listed_applications
+        assert any(row["application_id"] == created_application["application_id"] for row in listed_applications)
         assert "identity" not in created_application and "email" not in created_application
         encrypted_identity = app_store.for_tenant(tenant_a).get_application_identity(
             created_application["application_id"], subject_a
