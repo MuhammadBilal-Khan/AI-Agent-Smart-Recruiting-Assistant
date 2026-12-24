@@ -36,6 +36,16 @@ def test_interview_lifecycle():
             exported = client.get("/integrations/applications/export", params={"updated_since": (now - timedelta(days=1)).isoformat()})
             assert exported.status_code == 200 and any(a["application_id"] == imported.json()["application_id"] for a in exported.json())
             assert client.get("/usage").json()["counts"]["applications"] == 2
+            analytics = client.get("/analytics")
+            assert analytics.status_code == 200, analytics.text
+            summary = analytics.json()
+            assert summary["usage"]["applications"] >= 2
+            assert "applications" in summary["analytics"]
+            assert "audit_events" in summary["analytics"]
+            csv_export = client.get("/analytics/export")
+            assert csv_export.status_code == 200
+            assert csv_export.headers["content-type"].startswith("text/csv")
+            assert "metric,category,value" in csv_export.text
             path = f"/applications/{application['application_id']}/interviews"
             body = {"interviewer": "Alex", "starts_at": (now + timedelta(days=1)).isoformat(),
                     "ends_at": (now + timedelta(days=1, hours=1)).isoformat(), "criteria": ["Python", "Design"]}

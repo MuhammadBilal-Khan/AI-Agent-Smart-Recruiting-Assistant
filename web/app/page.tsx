@@ -67,6 +67,19 @@ type BillingSummary = {
   subscription: { stripe_customer_id?: string | null; stripe_subscription_id?: string | null; stripe_price_id?: string | null; status?: string | null; current_period_end?: string | null; cancel_at_period_end: boolean } | null;
   invoices: BillingInvoice[];
 };
+type OperationsSummary = {
+  month: string;
+  usage: Record<string, number>;
+  analytics: {
+    requisitions: Record<string, number>;
+    applications: { status: Record<string, number>; stages: Record<string, number> };
+    interviews: Record<string, number>;
+    offers: Record<string, number>;
+    jobs: Record<string, number>;
+    open_feedback: number;
+    audit_events: number;
+  };
+};
 type DocumentMatch = { document_id: string; filename: string; excerpt: string };
 type Scorecard = { ratings: Record<string, number>; notes: string };
 type Section = "Overview" | "Requisitions" | "Candidates" | "Applications" | "Operations" | "Billing" | "Pilot feedback";
@@ -132,6 +145,7 @@ export default function Workspace() {
   const [billing, setBilling] = useState<BillingSummary | null>(null);
   const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([]);
   const [usage, setUsage] = useState<Record<string, number> | null>(null);
+  const [operationsSummary, setOperationsSummary] = useState<OperationsSummary | null>(null);
   const [pilotFeedback, setPilotFeedback] = useState<PilotFeedback[] | null>(null);
   const [matches, setMatches] = useState<DocumentMatch[] | null>(null);
   const [identity, setIdentity] = useState<{ name: string; email: string; phone?: string } | null>(null);
@@ -181,6 +195,7 @@ export default function Workspace() {
       setBilling(null);
       setBillingPlans([]);
       setUsage(null);
+      setOperationsSummary(null);
       setPilotFeedback(null);
       setMatches(null);
       setIdentity(null);
@@ -375,8 +390,27 @@ export default function Workspace() {
         api<AutomationRule[]>("/automation/rules"),
         api<Connector[]>("/integrations/connectors"),
       ]);
-      setJobs(j); setUsage(u.counts); setAutomationRules(r); setConnectors(c);
+      const summary = await api<OperationsSummary>("/operations/summary");
+      setJobs(j); setUsage(u.counts); setAutomationRules(r); setConnectors(c); setOperationsSummary(summary);
     }, "Operations updated.")}>Load admin overview</button></div>
+      {operationsSummary && <div className="grid">
+        <div className="item">
+          <strong>Reporting period</strong>
+          <p className="muted">{operationsSummary.month}</p>
+          <p>{Object.entries(operationsSummary.usage).map(([key, value]) => `${key}: ${value}`).join(" · ")}</p>
+        </div>
+        <div className="item">
+          <strong>Hiring funnel</strong>
+          <p>{Object.entries(operationsSummary.analytics.applications.status).map(([key, value]) => `${key}: ${value}`).join(" · ") || "No applications"}</p>
+          <p className="muted">Stages: {Object.entries(operationsSummary.analytics.applications.stages).map(([key, value]) => `${key}: ${value}`).join(" · ") || "None"}</p>
+        </div>
+        <div className="item">
+          <strong>Operational health</strong>
+          <p>{operationsSummary.analytics.audit_events} audit events · {operationsSummary.analytics.open_feedback} open feedback items</p>
+          <p className="muted">Jobs: {Object.entries(operationsSummary.analytics.jobs).map(([key, value]) => `${key}: ${value}`).join(" · ") || "None"}</p>
+          <a className="secondary" href="/api/recruiting/analytics/export" target="_blank" rel="noreferrer">Export CSV</a>
+        </div>
+      </div>}
       {usage && <p className="muted">This month · {Object.entries(usage).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>}
       <h3>Workflow automation rules</h3>
       {automationRules?.map(rule => <div className="item row" key={rule.rule_id}>

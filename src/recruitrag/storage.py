@@ -2066,6 +2066,73 @@ class RunStore:
                     model.tenant_id == self.organization_id, model.created_at >= start, model.created_at < end)) or 0
             return counts
 
+    def operational_analytics(self, start: datetime, end: datetime) -> dict[str, Any]:
+        with self._sessions() as session:
+            requisition_statuses = dict(session.execute(
+                select(Requisition.status, func.count()).where(
+                    Requisition.tenant_id == self.organization_id,
+                    Requisition.created_at >= start,
+                    Requisition.created_at < end,
+                ).group_by(Requisition.status)
+            ).all())
+            application_statuses = dict(session.execute(
+                select(Application.status, func.count()).where(
+                    Application.tenant_id == self.organization_id,
+                    Application.created_at >= start,
+                    Application.created_at < end,
+                ).group_by(Application.status)
+            ).all())
+            application_stages = dict(session.execute(
+                select(Application.stage_key, func.count()).where(
+                    Application.tenant_id == self.organization_id,
+                    Application.created_at >= start,
+                    Application.created_at < end,
+                ).group_by(Application.stage_key)
+            ).all())
+            interview_statuses = dict(session.execute(
+                select(Interview.status, func.count()).where(
+                    Interview.tenant_id == self.organization_id,
+                    Interview.created_at >= start,
+                    Interview.created_at < end,
+                ).group_by(Interview.status)
+            ).all())
+            offer_statuses = dict(session.execute(
+                select(Offer.status, func.count()).where(
+                    Offer.tenant_id == self.organization_id,
+                    Offer.created_at >= start,
+                    Offer.created_at < end,
+                ).group_by(Offer.status)
+            ).all())
+            job_statuses = dict(session.execute(
+                select(BackgroundJob.status, func.count()).where(
+                    BackgroundJob.tenant_id == self.organization_id,
+                    BackgroundJob.created_at >= start,
+                    BackgroundJob.created_at < end,
+                ).group_by(BackgroundJob.status)
+            ).all())
+            open_feedback = session.scalar(
+                select(func.count()).select_from(PilotFeedback).where(
+                    PilotFeedback.tenant_id == self.organization_id,
+                    PilotFeedback.status != "resolved",
+                )
+            ) or 0
+            audit_events = session.scalar(
+                select(func.count()).select_from(AuditEvent).where(
+                    AuditEvent.organization_id == self.organization_id,
+                    AuditEvent.occurred_at >= start,
+                    AuditEvent.occurred_at < end,
+                )
+            ) or 0
+            return {
+                "requisitions": requisition_statuses,
+                "applications": {"status": application_statuses, "stages": application_stages},
+                "interviews": interview_statuses,
+                "offers": offer_statuses,
+                "jobs": job_statuses,
+                "open_feedback": open_feedback,
+                "audit_events": audit_events,
+            }
+
     def add_pilot_feedback(self, category: str, priority: str, description: str, actor_sub: str) -> dict[str, Any]:
         with self._sessions.begin() as session:
             row = PilotFeedback(feedback_id=uuid.uuid4().hex, tenant_id=self.organization_id,

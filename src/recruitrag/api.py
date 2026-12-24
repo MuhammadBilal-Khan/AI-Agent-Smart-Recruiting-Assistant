@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
 import os
 import re
@@ -1044,6 +1046,67 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         except ValueError as error:
             raise HTTPException(422, "Use a month in YYYY-MM format.") from error
         return {"month": month, "counts": _tenant_store(request, principal).monthly_usage(start, end)}
+
+    @app.get("/analytics")
+    @app.get("/operations/summary")
+    def operations_summary(request: Request, response: Response, month: str | None = None,
+                           principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        if month is None:
+            now = datetime.now(timezone.utc)
+            month = f"{now.year:04d}-{now.month:02d}"
+        try:
+            start = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+            if month != start.strftime("%Y-%m") or start.year >= 9999:
+                raise ValueError
+            end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
+        except ValueError as error:
+            raise HTTPException(422, "Use a month in YYYY-MM format.") from error
+        store = _tenant_store(request, principal)
+        return {
+            "month": month,
+            "usage": store.monthly_usage(start, end),
+            "analytics": store.operational_analytics(start, end),
+        }
+
+    @app.get("/analytics/export")
+    def analytics_export(request: Request, month: str | None = None,
+                         principal: Principal = Depends(require_tenant_admin)) -> Response:
+        if month is None:
+            now = datetime.now(timezone.utc)
+            month = f"{now.year:04d}-{now.month:02d}"
+        try:
+            start = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+            if month != start.strftime("%Y-%m"):
+                raise ValueError
+            end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
+        except ValueError as error:
+            raise HTTPException(422, "Use a month in YYYY-MM format.") from error
+        store = _tenant_store(request, principal)
+        usage = store.monthly_usage(start, end)
+        analytics = store.operational_analytics(start, end)
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["metric", "category", "value"])
+        for category, value in usage.items():
+            writer.writerow(["usage", category, value])
+        for section in ("requisitions", "interviews", "offers", "jobs"):
+            for category, value in analytics[section].items():
+                writer.writerow([section, category, value])
+        for category, value in analytics["applications"]["status"].items():
+            writer.writerow(["application_status", category, value])
+        for category, value in analytics["applications"]["stages"].items():
+            writer.writerow(["application_stage", category, value])
+        for category in ("open_feedback", "audit_events"):
+            writer.writerow(["operations", category, analytics[category]])
+        return Response(
+            content=buffer.getvalue(),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="recruitrag-{month}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/billing/plans")
     def billing_plans(principal: Principal = Depends(require_tenant_admin)) -> list[dict[str, str]]:
