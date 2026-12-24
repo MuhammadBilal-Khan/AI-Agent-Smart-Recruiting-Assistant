@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import uuid
@@ -13,6 +14,7 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+import stripe
 
 from .agent import RecruiterAgent
 from .auth import Principal, current_principal, validate_auth_configuration
@@ -160,6 +162,11 @@ class ConnectorCreate(BaseModel):
     external_account: str = Field(min_length=1, max_length=200)
 
 
+class BillingCheckoutCreate(BaseModel):
+    price_id: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(min_length=16, max_length=255)
+
+
 class PilotFeedbackCreate(BaseModel):
     category: Literal["bug", "usability", "suggestion"]
     priority: Literal["normal", "high", "blocker"] = "normal"
@@ -237,6 +244,32 @@ def require_tenant_admin(principal: Principal = Depends(current_tenant_principal
     if "admin" not in principal.roles:
         raise HTTPException(403, "Administrator access is required.")
     return principal
+
+
+def _stripe_price_catalog() -> list[dict[str, str]]:
+    plans = []
+    for key, price_id in sorted(os.environ.items()):
+        if not re.fullmatch(r"STRIPE_PRICE_[A-Z0-9_]+", key) or not re.fullmatch(r"price_[A-Za-z0-9]+", price_id):
+            continue
+        plan_id = key.removeprefix("STRIPE_PRICE_").lower()
+        plans.append({"plan_id": plan_id, "name": plan_id.replace("_", " ").title(), "price_id": price_id})
+    return plans
+
+
+def _stripe_client() -> stripe.StripeClient:
+    secret_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    if not secret_key:
+        raise HTTPException(503, "Billing is not configured: STRIPE_SECRET_KEY is missing.")
+    return stripe.StripeClient(secret_key, max_network_retries=2)
+
+
+def _billing_urls() -> tuple[str, str]:
+    base_url = os.getenv("RECRUITRAG_WEB_URL", "").strip().rstrip("/")
+    if not re.fullmatch(r"https?://[^/\s]+", base_url) or "?" in base_url or "#" in base_url:
+        raise HTTPException(503, "Billing is not configured: set RECRUITRAG_WEB_URL to the workspace origin.")
+    if os.getenv("RECRUITRAG_ENV", "development").lower() not in {"development", "test"} and not base_url.startswith("https://"):
+        raise HTTPException(503, "Production billing requires an HTTPS RECRUITRAG_WEB_URL.")
+    return f"{base_url}/?billing=success", f"{base_url}/?billing=cancelled"
 
 
 def _tenant_store(request: Request, principal: Principal) -> RunStore:
@@ -1011,6 +1044,119 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         except ValueError as error:
             raise HTTPException(422, "Use a month in YYYY-MM format.") from error
         return {"month": month, "counts": _tenant_store(request, principal).monthly_usage(start, end)}
+
+    @app.get("/billing/plans")
+    def billing_plans(principal: Principal = Depends(require_tenant_admin)) -> list[dict[str, str]]:
+        return _stripe_price_catalog()
+
+    @app.get("/billing")
+    def billing_summary(request: Request, response: Response,
+                        principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return _tenant_store(request, principal).billing_summary()
+
+    @app.post("/billing/checkout")
+    def billing_checkout(body: BillingCheckoutCreate, request: Request,
+                         principal: Principal = Depends(require_tenant_admin)) -> dict[str, str]:
+        plan = next((item for item in _stripe_price_catalog() if item["price_id"] == body.price_id), None)
+        if plan is None:
+            raise HTTPException(422, "Select a configured billing plan.")
+        success_url, cancel_url = _billing_urls()
+        client = _stripe_client()
+        account = _tenant_store(request, principal).billing_summary()["subscription"]
+        if account and account["stripe_subscription_id"] and account["status"] not in {"canceled", "incomplete_expired"}:
+            raise HTTPException(409, "A subscription already exists. Use the billing portal to manage it.")
+        params: dict[str, Any] = {
+            "mode": "subscription",
+            "line_items": [{"price": body.price_id, "quantity": 1}],
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "client_reference_id": principal.tenant_id,
+            "metadata": {"tenant_id": principal.tenant_id, "price_id": body.price_id},
+            "subscription_data": {"metadata": {"tenant_id": principal.tenant_id, "price_id": body.price_id}},
+        }
+        if account and account["stripe_customer_id"]:
+            params["customer"] = account["stripe_customer_id"]
+        elif principal.email:
+            params["customer_email"] = principal.email
+        try:
+            session = client.v1.checkout.sessions.create(
+                params, options={"idempotency_key": body.idempotency_key},
+            )
+        except stripe.StripeError as error:
+            raise HTTPException(502, "Stripe could not create the checkout session.") from error
+        if not session.url:
+            raise HTTPException(502, "Stripe returned a checkout session without a URL.")
+        return {"checkout_url": session.url, "session_id": session.id}
+
+    @app.post("/billing/portal")
+    def billing_portal(request: Request,
+                       principal: Principal = Depends(require_tenant_admin)) -> dict[str, str]:
+        account = _tenant_store(request, principal).billing_summary()["subscription"]
+        if not account or not account["stripe_customer_id"]:
+            raise HTTPException(409, "Complete a subscription checkout before opening the billing portal.")
+        base_url = os.getenv("RECRUITRAG_WEB_URL", "").strip().rstrip("/")
+        if not re.fullmatch(r"https?://[^/\s]+", base_url):
+            raise HTTPException(503, "Billing is not configured: set RECRUITRAG_WEB_URL to the workspace origin.")
+        if os.getenv("RECRUITRAG_ENV", "development").lower() not in {"development", "test"} and not base_url.startswith("https://"):
+            raise HTTPException(503, "Production billing requires an HTTPS RECRUITRAG_WEB_URL.")
+        client = _stripe_client()
+        try:
+            session = client.v1.billing_portal.sessions.create({
+                "customer": account["stripe_customer_id"],
+                "return_url": f"{base_url}/?billing=portal-return",
+            })
+        except stripe.StripeError as error:
+            raise HTTPException(502, "Stripe could not create the billing portal session.") from error
+        return {"portal_url": session.url}
+
+    @app.post("/billing/stripe/webhook", include_in_schema=False)
+    async def stripe_webhook(request: Request, stripe_signature: str | None = Header(default=None, alias="Stripe-Signature")) -> dict[str, bool]:
+        signing_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+        if not signing_secret:
+            raise HTTPException(503, "Billing webhook is not configured: STRIPE_WEBHOOK_SECRET is missing.")
+        if not stripe_signature:
+            raise HTTPException(400, "Stripe-Signature header is required.")
+        payload = await request.body()
+        try:
+            stripe.Webhook.construct_event(payload, stripe_signature, signing_secret)
+            event = json.loads(payload)
+        except (stripe.SignatureVerificationError, ValueError) as error:
+            raise HTTPException(400, "Invalid Stripe webhook signature or payload.") from error
+        event_type = event.get("type")
+        event_id = event.get("id")
+        event_object = event.get("data", {}).get("object", {})
+        supported = (
+            event_type == "checkout.session.completed"
+            or event_type in {"customer.subscription.created", "customer.subscription.updated",
+                              "customer.subscription.deleted"}
+            or (isinstance(event_type, str) and event_type.startswith("invoice."))
+        )
+        if not supported:
+            return {"received": True, "processed": False}
+        metadata = event_object.get("metadata") or {}
+        tenant_id = metadata.get("tenant_id") or event_object.get("client_reference_id")
+        if not tenant_id and isinstance(event_type, str) and event_type.startswith("invoice."):
+            parent = event_object.get("parent") or {}
+            subscription_details = parent.get("subscription_details") or {}
+            tenant_id = (subscription_details.get("metadata") or {}).get("tenant_id")
+            subscription_id = event_object.get("subscription") or subscription_details.get("subscription")
+            if not tenant_id and subscription_id:
+                try:
+                    subscription = _stripe_client().v1.subscriptions.retrieve(
+                        RunStore._stripe_object_id(subscription_id),
+                    )
+                    tenant_id = subscription.metadata.get("tenant_id")
+                except stripe.StripeError as error:
+                    raise HTTPException(502, "Stripe subscription metadata could not be retrieved.") from error
+        if not isinstance(tenant_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,36}", tenant_id):
+            raise HTTPException(400, "Stripe event is missing valid RecruitRAG tenant metadata.")
+        if not isinstance(event_id, str):
+            raise HTTPException(400, "Stripe event ID is missing.")
+        processed = request.app.state.store.for_tenant(tenant_id).apply_stripe_event(
+            event_id, event_type, event_object, tenant_id,
+        )
+        return {"received": True, "processed": processed}
 
     @app.get("/jobs")
     def list_jobs(request: Request, limit: int = 50,

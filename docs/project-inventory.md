@@ -1,7 +1,7 @@
 # RecruitRAG project inventory
 
 **Snapshot:** 2026-12-22
-**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete; Phase 4 configurable pipeline implementation and acceptance checks are complete; Phase 5 AI document processing implementation and acceptance checks are complete; Phase 6 workflow automation implementation and acceptance checks are complete; Phase 7 interview, communication, and offer foundations are complete pending live provider delivery verification; Phase 8 ATS/calendar connector lifecycle and reconciliation foundations are complete pending live provider verification. This is not a production-readiness or compliance certification.
+**Status:** Phase 1 complete; Phase 2 implementation is complete pending live identity verification; Phase 3 implementation and acceptance checks are complete; Phase 4 configurable pipeline implementation and acceptance checks are complete; Phase 5 AI document processing implementation and acceptance checks are complete; Phase 6 workflow automation implementation and acceptance checks are complete; Phase 7 interview, communication, and offer foundations are complete pending live provider delivery verification; Phase 8 ATS/calendar connector lifecycle and reconciliation foundations are complete pending live provider verification; Phase 9 Stripe billing implementation is complete pending live account verification. This is not a production-readiness or compliance certification.
 
 ## Executive summary
 
@@ -46,8 +46,8 @@ The current product still includes the original blind resume-screening and Strea
 
 Verified in this assessment:
 
-- `uv run pytest -q`: **55 passed, 1 skipped**.
-- `uv run alembic heads`: one migration head, **`20261222_0016`**.
+- `uv run pytest -q`: **57 passed, 1 skipped**.
+- `uv run alembic heads`: one migration head, **`20261223_0019`**.
 - The complete Alembic chain upgrades successfully on temporary SQLite and on disposable PostgreSQL 17.
 - `scripts/run_postgres_rls.ps1` passed: application role restrictions, tenant-scoped reads, empty no-context reads, rejected cross-tenant writes, self-service organization creation, and email-bound single-use invitation acceptance.
 - Frontend dependencies installed from the frozen lockfile with Node.js **24.24.0** and pnpm **11.25.0**.

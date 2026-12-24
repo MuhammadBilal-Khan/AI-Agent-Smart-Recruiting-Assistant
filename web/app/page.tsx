@@ -61,9 +61,15 @@ type AutomationRule = {
 };
 type PilotFeedback = { feedback_id: string; category: string; priority: string; description: string; status: string };
 type Connector = { connector_id: string; provider: string; kind: "ats" | "calendar"; external_account: string; status: string; last_sync_at?: string | null; last_error?: string | null };
+type BillingPlan = { plan_id: string; name: string; price_id: string };
+type BillingInvoice = { invoice_id: string; status: string; amount_due: number; amount_paid: number; currency: string; hosted_invoice_url?: string | null; invoice_pdf?: string | null; created_at: string; paid_at?: string | null };
+type BillingSummary = {
+  subscription: { stripe_customer_id?: string | null; stripe_subscription_id?: string | null; stripe_price_id?: string | null; status?: string | null; current_period_end?: string | null; cancel_at_period_end: boolean } | null;
+  invoices: BillingInvoice[];
+};
 type DocumentMatch = { document_id: string; filename: string; excerpt: string };
 type Scorecard = { ratings: Record<string, number>; notes: string };
-type Section = "Overview" | "Requisitions" | "Candidates" | "Applications" | "Operations" | "Pilot feedback";
+type Section = "Overview" | "Requisitions" | "Candidates" | "Applications" | "Operations" | "Billing" | "Pilot feedback";
 type Organization = { tenant_id: string; slug: string; display_name: string; role: string };
 
 const iconPaths: Record<string, React.ReactNode> = {
@@ -72,6 +78,7 @@ const iconPaths: Record<string, React.ReactNode> = {
   Applications: <><circle cx="9" cy="8" r="4"/><path d="M2.5 21v-2a6.5 6.5 0 0 1 13 0v2M16 4a4 4 0 0 1 0 8m2 3a5 5 0 0 1 3.5 5"/></>,
   Candidates: <><circle cx="9" cy="8" r="4"/><path d="M2 21v-2a7 7 0 0 1 14 0v2M16 5a4 4 0 0 1 0 7m2 3a5 5 0 0 1 4 5v1"/></>,
   Operations: <><path d="M3 18h18M6 15V9m6 6V4m6 11v-5"/></>,
+  Billing: <><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h3"/></>,
   "Pilot feedback": <><path d="M21 11a8 8 0 0 1-8 8H8l-5 3V6a3 3 0 0 1 3-3h7a8 8 0 0 1 8 8Z"/><path d="M7 9h9M7 13h6"/></>,
   Search: <><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></>,
   Arrow: <><path d="M4 12h15m-6-6 6 6-6 6"/></>,
@@ -84,7 +91,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{iconPaths[name]}</svg>;
 }
 
-const sections: Section[] = ["Overview", "Requisitions", "Candidates", "Applications", "Operations", "Pilot feedback"];
+const sections: Section[] = ["Overview", "Requisitions", "Candidates", "Applications", "Operations", "Billing", "Pilot feedback"];
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`/api/recruiting${path}`, { ...options, cache: "no-store",
@@ -122,6 +129,8 @@ export default function Workspace() {
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [automationRules, setAutomationRules] = useState<AutomationRule[] | null>(null);
   const [connectors, setConnectors] = useState<Connector[] | null>(null);
+  const [billing, setBilling] = useState<BillingSummary | null>(null);
+  const [billingPlans, setBillingPlans] = useState<BillingPlan[]>([]);
   const [usage, setUsage] = useState<Record<string, number> | null>(null);
   const [pilotFeedback, setPilotFeedback] = useState<PilotFeedback[] | null>(null);
   const [matches, setMatches] = useState<DocumentMatch[] | null>(null);
@@ -169,6 +178,8 @@ export default function Workspace() {
       setCommunications([]);
       setJobs(null);
       setConnectors(null);
+      setBilling(null);
+      setBillingPlans([]);
       setUsage(null);
       setPilotFeedback(null);
       setMatches(null);
@@ -261,6 +272,18 @@ export default function Workspace() {
       Promise.all([api<Application[]>(`/requisitions/${roleId}/applications`), api<Approval[]>(`/requisitions/${roleId}/approvals`)]).then(([a, p]) => { if (live) { setApplications(a); setApprovals(p); } }).catch(e => { if (live) setError(e.message); }); return () => { live = false; }; }
   }, [roleId]);
   const loadApplications = async () => { if (roleId) setApplications(await api<Application[]>(`/requisitions/${roleId}/applications`)); };
+  const loadBilling = useCallback(async () => {
+    const [summary, plans] = await Promise.all([
+      api<BillingSummary>("/billing"),
+      api<BillingPlan[]>("/billing/plans"),
+    ]);
+    setBilling(summary);
+    setBillingPlans(plans);
+  }, []);
+  useEffect(() => {
+    if (!selectedTenantId || section !== "Billing") return;
+    loadBilling().catch(e => setError(e.message));
+  }, [selectedTenantId, section, loadBilling]);
   const loadDetails = useCallback(async () => {
     if (!applicationId || !selected) return;
     const [i, d, t, o, c] = await Promise.all([api<Interview[]>(`/applications/${applicationId}/interviews`), api<Document[]>(`/candidates/${selected.candidate_id}/documents`), api<Task[]>(`/applications/${applicationId}/tasks`), api<Offer[]>(`/applications/${applicationId}/offers`), api<Communication[]>(`/applications/${applicationId}/communications`)]);
@@ -278,6 +301,7 @@ export default function Workspace() {
     Overview: "A clear view of your recruiting activity.", Requisitions: "Create and manage hiring requests and pipelines.",
     Candidates: "Review candidate profiles and their application history.",
     Applications: "Review applicants, documents and interview activity.", Operations: "Monitor background jobs and workspace usage.",
+    Billing: "Manage your subscription and view invoices.",
     "Pilot feedback": "Collect and review feedback from your recruiting team.",
   };
   const openRole = (id: string) => { setRoleId(id); setSection("Applications"); };
@@ -320,9 +344,10 @@ export default function Workspace() {
     </section></main>;
   }
   const selectedOrganization = organizations.find(organization => organization.tenant_id === selectedTenantId);
+  const visibleSections = sections.filter(item => item !== "Billing" || selectedOrganization?.role === "admin");
   return <div className="app-shell">
     <aside className="sidebar"><div className="brand"><div className="brand-mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 23V9l8-4v14z" fill="#a7b8ff"/><path d="M14 27V13l8-4v14z" fill="#fff"/><path d="M23 22V8l5-3v14z" fill="#79dfc9"/></svg></div><div><strong>RecruitRAG</strong><span>Talent workspace</span></div></div>
-      <div className="nav-label">WORKSPACE</div><nav aria-label="Workspace navigation">{sections.map(item => <button key={item} className={`nav-item ${section === item ? "active" : ""}`} aria-current={section === item ? "page" : undefined} onClick={() => { setSection(item); setError(""); setNotice(""); }}><Icon name={item}/><span>{item}</span>{section === item && <i/>}</button>)}</nav>
+      <div className="nav-label">WORKSPACE</div><nav aria-label="Workspace navigation">{visibleSections.map(item => <button key={item} className={`nav-item ${section === item ? "active" : ""}`} aria-current={section === item ? "page" : undefined} onClick={() => { setSection(item); setError(""); setNotice(""); }}><Icon name={item}/><span>{item}</span>{section === item && <i/>}</button>)}</nav>
      <div className="sidebar-bottom"><div className="workspace-avatar">{(selectedOrganization?.display_name ?? "RW").slice(0, 2).toUpperCase()}</div><div><strong>{selectedOrganization?.display_name ?? "Recruiting workspace"}</strong><span>{user.email}</span></div></div>
     </aside>
     <div className="app-main"><header className="topbar"><div className="breadcrumb"><span>Workspace</span><b>/</b><strong>{section}</strong></div>
@@ -396,6 +421,35 @@ export default function Workspace() {
       {jobs?.map(j => <div className="item row" key={j.job_id}><span>{j.kind}</span><span className="pill">{j.status} · {j.attempts} attempts</span>
         {j.last_error && <span className="muted">{j.last_error}</span>}
         {j.status === "failed" && <button disabled={busy} onClick={() => void action(async () => { await post(`/jobs/${j.job_id}/retry`, {}); setJobs(await api<Job[]>("/jobs")); }, "Job queued.")}>Retry</button>}</div>)}
+    </section>}
+    {section === "Billing" && <section className="card"><div className="row"><div><h2>Subscription</h2><p className="muted">Payments and invoices are securely managed by Stripe.</p></div><button className="secondary" disabled={busy} onClick={() => void action(loadBilling, "Billing information refreshed.")}>Refresh</button></div>
+      {billing?.subscription ? <div className="item">
+        <strong>{billingPlans.find(plan => plan.price_id === billing.subscription?.stripe_price_id)?.name ?? "Subscription"}</strong>
+        <span className="pill">{billing.subscription.status ?? "pending"}</span>
+        {billing.subscription.current_period_end && <p className="muted">Current period ends {new Date(billing.subscription.current_period_end).toLocaleDateString()}</p>}
+        {billing.subscription.cancel_at_period_end && <p className="muted">Cancellation is scheduled at the end of the current period.</p>}
+        {billing.subscription.stripe_customer_id && <button className="secondary" disabled={busy} onClick={() => void action(async () => {
+          const portal = await post<{ portal_url: string }>("/billing/portal", {});
+          window.location.assign(portal.portal_url);
+        }, "Opening billing portal.")}>Manage billing</button>}
+      </div> : <p className="muted">No subscription is connected to this workspace yet.</p>}
+      {billingPlans.length > 0 && (!billing?.subscription?.stripe_subscription_id || ["canceled", "incomplete_expired"].includes(billing.subscription.status ?? "")) ? <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {
+        const session = await post<{ checkout_url: string }>("/billing/checkout", {
+          price_id: f.get("price_id"),
+          idempotency_key: window.crypto.randomUUID(),
+        });
+        window.location.assign(session.checkout_url);
+      }, "Opening secure checkout."); }}>
+        <label>Plan<select name="price_id" required defaultValue=""><option value="" disabled>Select a plan</option>{billingPlans.map(plan =>
+          <option key={plan.price_id} value={plan.price_id}>{plan.name}</option>)}</select></label>
+        <button className="primary-action" disabled={busy}>Subscribe</button>
+      </form> : <p className="muted">No billing plans are configured. An administrator must configure Stripe price IDs.</p>}
+      <h3>Invoices</h3>{billing?.invoices.length ? billing.invoices.map(invoice => <div className="item row" key={invoice.invoice_id}>
+        <span>{new Date(invoice.created_at).toLocaleDateString()}</span>
+        <span className="pill">{invoice.status}</span>
+        <strong>{new Intl.NumberFormat(undefined, { style: "currency", currency: invoice.currency.toUpperCase() }).format(invoice.amount_paid / 100)}</strong>
+        {invoice.hosted_invoice_url && <a className="secondary" href={invoice.hosted_invoice_url} target="_blank" rel="noreferrer">View invoice</a>}
+      </div>) : <p className="muted">Invoices will appear here after Stripe sends billing updates.</p>}
     </section>}
     {section === "Pilot feedback" && <section className="card"><h2>Pilot feedback</h2><div className="grid">
       <form className="stack" onSubmit={e => { const f = form(e); void action(async () => {

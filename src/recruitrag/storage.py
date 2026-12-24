@@ -453,6 +453,45 @@ class IntegrationSyncRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class BillingAccount(Base):
+    __tablename__ = "billing_accounts"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), primary_key=True)
+    stripe_customer_id: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
+    stripe_subscription_id: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
+    stripe_price_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    subscription_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BillingInvoice(Base):
+    __tablename__ = "billing_invoices"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id"], ["billing_accounts.tenant_id"], ondelete="CASCADE",
+        name="fk_billing_invoice_tenant",
+    ),)
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    stripe_invoice_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    status: Mapped[str] = mapped_column(String(30))
+    amount_due: Mapped[int] = mapped_column(Integer)
+    amount_paid: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3))
+    hosted_invoice_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    invoice_pdf: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class StripeWebhookEvent(Base):
+    __tablename__ = "stripe_webhook_events"
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(100))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class PilotFeedback(Base):
     __tablename__ = "pilot_feedback"
     feedback_id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -2253,6 +2292,120 @@ class RunStore:
             "error": row.error,
             "started_at": row.started_at.isoformat(),
             "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        }
+
+    def billing_summary(self) -> dict[str, Any]:
+        with self._sessions() as session:
+            account = session.get(BillingAccount, self.organization_id)
+            invoices = session.scalars(select(BillingInvoice).where(
+                BillingInvoice.tenant_id == self.organization_id,
+            ).order_by(BillingInvoice.created_at.desc()).limit(50)).all()
+            return {
+                "subscription": self._billing_account_dict(account) if account else None,
+                "invoices": [self._billing_invoice_dict(invoice) for invoice in invoices],
+            }
+
+    def apply_stripe_event(self, event_id: str, event_type: str, event_object: dict[str, Any],
+                           tenant_id: str) -> bool:
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            if session.get(StripeWebhookEvent, (tenant_id, event_id)) is not None:
+                return False
+            account = session.get(BillingAccount, tenant_id)
+            if account is None:
+                account = BillingAccount(tenant_id=tenant_id, updated_at=now, cancel_at_period_end=False)
+                session.add(account)
+                session.flush()
+
+            if event_type == "checkout.session.completed":
+                account.stripe_customer_id = self._stripe_object_id(event_object.get("customer"))
+                account.stripe_subscription_id = self._stripe_object_id(event_object.get("subscription"))
+                account.stripe_price_id = event_object.get("metadata", {}).get("price_id")
+                if account.stripe_subscription_id:
+                    account.subscription_status = "pending"
+            elif event_type.startswith("customer.subscription."):
+                account.stripe_customer_id = self._stripe_object_id(event_object.get("customer")) or account.stripe_customer_id
+                account.stripe_subscription_id = self._stripe_object_id(event_object.get("id"))
+                account.subscription_status = str(event_object.get("status", "unknown"))
+                items = event_object.get("items", {}).get("data", [])
+                if items:
+                    account.stripe_price_id = items[0].get("price", {}).get("id")
+                account.current_period_start = self._stripe_timestamp(event_object.get("current_period_start"))
+                account.current_period_end = self._stripe_timestamp(event_object.get("current_period_end"))
+                account.cancel_at_period_end = bool(event_object.get("cancel_at_period_end", False))
+            elif event_type.startswith("invoice."):
+                invoice_id = self._stripe_object_id(event_object.get("id"))
+                if invoice_id:
+                    created_at = self._stripe_timestamp(event_object.get("created")) or now
+                    paid_timestamp = event_object.get("status_transitions", {}).get("paid_at")
+                    invoice = session.get(BillingInvoice, (tenant_id, invoice_id))
+                    if invoice is None:
+                        invoice = BillingInvoice(
+                            tenant_id=tenant_id,
+                            stripe_invoice_id=invoice_id,
+                            status=str(event_object.get("status", "unknown")),
+                            amount_due=int(event_object.get("amount_due") or 0),
+                            amount_paid=int(event_object.get("amount_paid") or 0),
+                            currency=str(event_object.get("currency") or "usd")[:3],
+                            created_at=created_at,
+                        )
+                        session.add(invoice)
+                    invoice.status = str(event_object.get("status", "unknown"))
+                    invoice.amount_due = int(event_object.get("amount_due") or 0)
+                    invoice.amount_paid = int(event_object.get("amount_paid") or 0)
+                    invoice.currency = str(event_object.get("currency") or "usd")[:3]
+                    invoice.hosted_invoice_url = event_object.get("hosted_invoice_url")
+                    invoice.invoice_pdf = event_object.get("invoice_pdf")
+                    invoice.paid_at = self._stripe_timestamp(paid_timestamp)
+
+            account.updated_at = now
+            session.add(StripeWebhookEvent(
+                tenant_id=tenant_id, event_id=event_id, event_type=event_type, received_at=now,
+            ))
+            self._add_event(session, "system:stripe", f"billing.{event_type}", None, {
+                "event_id": event_id,
+            })
+            return True
+
+    @staticmethod
+    def _stripe_object_id(value: Any) -> str | None:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict) and isinstance(value.get("id"), str):
+            return value["id"]
+        return None
+
+    @staticmethod
+    def _stripe_timestamp(value: Any) -> datetime | None:
+        if not isinstance(value, (int, float)):
+            return None
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+
+    @staticmethod
+    def _billing_account_dict(row: BillingAccount) -> dict[str, Any]:
+        return {
+            "stripe_customer_id": row.stripe_customer_id,
+            "stripe_subscription_id": row.stripe_subscription_id,
+            "stripe_price_id": row.stripe_price_id,
+            "status": row.subscription_status,
+            "current_period_start": row.current_period_start.isoformat() if row.current_period_start else None,
+            "current_period_end": row.current_period_end.isoformat() if row.current_period_end else None,
+            "cancel_at_period_end": row.cancel_at_period_end,
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    @staticmethod
+    def _billing_invoice_dict(row: BillingInvoice) -> dict[str, Any]:
+        return {
+            "invoice_id": row.stripe_invoice_id,
+            "status": row.status,
+            "amount_due": row.amount_due,
+            "amount_paid": row.amount_paid,
+            "currency": row.currency,
+            "hosted_invoice_url": row.hosted_invoice_url,
+            "invoice_pdf": row.invoice_pdf,
+            "created_at": row.created_at.isoformat(),
+            "paid_at": row.paid_at.isoformat() if row.paid_at else None,
         }
 
     def export_applications(self, updated_since: datetime, limit: int, offset: int) -> list[dict[str, Any]]:

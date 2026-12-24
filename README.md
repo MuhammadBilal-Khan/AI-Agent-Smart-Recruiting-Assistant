@@ -103,6 +103,11 @@ The callback URI must be the public app origin plus `/auth/callback`; do not use
 | `RETENTION_DAYS` | Screening-run retention window, from 1 to 3650 days (default 90). |
 | `ALLOW_EXTERNAL_AI` | `true` permits recruiters to opt into configured external model processing; default `false`. |
 | `OPENAI_API_KEY` | Optional model credential; by itself it does not enable external processing. |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe API credential and webhook signing secret; use test-mode values until billing acceptance checks pass. |
+| `STRIPE_PRICE_<PLAN>` | Stripe recurring price ID for a plan. Configure one environment variable per plan (for example `STRIPE_PRICE_STARTER=price_...`); RecruitRAG does not define or assume pricing. |
+| `RECRUITRAG_WEB_URL` | Workspace origin used for Stripe checkout and billing-portal return URLs; production must use HTTPS. |
+
+Stripe billing uses subscription Checkout Sessions and the Stripe customer portal. Configure a webhook endpoint at `/billing/stripe/webhook` for checkout completion, subscription lifecycle, and invoice events. Subscription and invoice state is updated only from verified, idempotently processed Stripe webhooks; a redirect from checkout does not activate a subscription.
 
 Streamlit OIDC client settings go in the ignored `.streamlit/secrets.toml` file; use the example as a template. Do not put credentials in the repository or container image.
 
