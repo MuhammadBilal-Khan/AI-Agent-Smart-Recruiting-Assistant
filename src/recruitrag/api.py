@@ -6,8 +6,10 @@ import base64
 import csv
 import io
 import json
+import logging
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -42,6 +44,7 @@ MAX_JOB_DESCRIPTION_CHARS = 50_000
 DEFAULT_RETENTION_DAYS = 90
 PUBLIC_APPLICATION_PRIVACY_NOTICE_VERSION = "recruitment-v1"
 PUBLIC_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+logger = logging.getLogger("recruitrag.api")
 
 
 class ChatRequest(BaseModel):
@@ -339,6 +342,29 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     )
     app.state.store = run_store
 
+    @app.middleware("http")
+    async def operational_headers(request: Request, call_next):
+        request_id = request.headers.get("x-request-id", "").strip() or uuid.uuid4().hex
+        started = time.monotonic()
+        response = await call_next(request)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        if production:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        logger.info(
+            "request request_id=%s method=%s path=%s status=%s duration_ms=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
+
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:
         try:
@@ -346,6 +372,14 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         except SQLAlchemyError as error:
             raise HTTPException(503, "The screening database is unavailable.") from error
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def readiness(request: Request) -> dict[str, str]:
+        try:
+            request.app.state.store.check()
+        except SQLAlchemyError as error:
+            raise HTTPException(503, "RecruitRAG is not ready.") from error
+        return {"status": "ready"}
 
     @app.get("/organizations")
     def list_organizations(

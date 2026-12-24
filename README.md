@@ -142,7 +142,8 @@ The worker processes scheduled task reminders, retries failures up to five attem
 
 `GET /usage?month=YYYY-MM` reports retained record counts for planning. It is not an invoice or payment ledger.
 
-- `GET /health` — database readiness.
+- `GET /health` — database connectivity check.
+- `GET /ready` — deployment readiness check; route traffic only after this succeeds.
 - `GET /organizations`, `POST /organizations` — list memberships and create a workspace for the verified identity (creator becomes administrator).
 - `GET /organization/members`, `PATCH /organization/members/{membership_id}` — administrator member management; the last active administrator cannot be removed or demoted.
 - `GET /organization/invitations`, `POST /organization/invitations`, `DELETE /organization/invitations/{invitation_id}` — create, inspect, and revoke seven-day, single-use, verified-email invitations.

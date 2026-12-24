@@ -44,7 +44,12 @@ def test_api(jd_text, resumes, monkeypatch):
     store = RunStore("sqlite:///:memory:")
     api_app = create_app(store)
     client = TestClient(api_app)
-    assert client.get("/health").json()["status"] == "ok"
+    health = client.get("/health")
+    ready = client.get("/ready")
+    assert health.json()["status"] == "ok"
+    assert ready.json()["status"] == "ready"
+    assert health.headers["x-request-id"]
+    assert health.headers["x-content-type-options"] == "nosniff"
     requisition_response = client.post(
         "/requisitions",
         json={"title": "Senior AI Engineer", "department": "Engineering", "location": "London"},

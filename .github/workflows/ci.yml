@@ -4,7 +4,7 @@ on:
     branches: [main]
   pull_request:
 jobs:
-  test:
+  python:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -16,3 +16,46 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -e ".[all]" reportlab
       - run: pytest -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "11.25.0"
+          run_install: false
+      - run: pnpm install --frozen-lockfile --trust-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run build
+
+  postgres-rls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Create disposable RLS secrets
+        run: |
+          cat > .db-secrets.env <<'EOF'
+          POSTGRES_PASSWORD=ci_owner_password
+          POSTGRES_APP_PASSWORD=ci_app_password
+          POSTGRES_RETENTION_PASSWORD=ci_retention_password
+          POSTGRES_PROVISIONING_PASSWORD=ci_provisioning_password
+          EOF
+      - name: Start disposable PostgreSQL
+        run: docker compose --env-file .db-secrets.env -f compose.rls-test.yaml up --detach --wait
+      - name: Run PostgreSQL RLS checks
+        env:
+          RLS_TEST_MIGRATION_DATABASE_URL: postgresql+psycopg://recruitrag:ci_owner_password@127.0.0.1:55432/recruitrag_test
+          RLS_TEST_APP_DATABASE_URL: postgresql+psycopg://recruitrag_app:ci_app_password@127.0.0.1:55432/recruitrag_test
+          RLS_TEST_PROVISIONING_DATABASE_URL: postgresql+psycopg://recruitrag_provisioner:ci_provisioning_password@127.0.0.1:55432/recruitrag_test
+        run: uv run --extra postgres python scripts/check_postgres_rls.py
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker compose --env-file .db-secrets.env -f compose.rls-test.yaml down --remove-orphans
