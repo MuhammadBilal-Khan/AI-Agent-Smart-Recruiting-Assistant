@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import stripe
@@ -27,15 +28,18 @@ from .llm import get_llm
 from .models import Requirement
 from .parsing import MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_BYTES, read_bytes
 from .pipeline import ScreeningResult, screen
-from .privacy import identity_key_hash, protect_payload, unprotect_payload
+from .privacy import client_address_hash, identity_key_hash, protect_payload, unprotect_payload
+from .rate_limit import WINDOW_SECONDS, client_address, limits_from_environment
 from .report import rows
 from .skills import TAXONOMY, indexed_skill_mentions
 from .storage import (
+    PossibleScreeningMatches,
     RequisitionConflict,
     RequisitionSelfApproval,
     RunStore,
     TenantInvitationError,
     TenantMembershipConflict,
+    UnreadableScreeningRun,
     store_from_environment,
 )
 
@@ -44,6 +48,7 @@ MAX_JOB_DESCRIPTION_CHARS = 50_000
 DEFAULT_RETENTION_DAYS = 90
 PUBLIC_APPLICATION_PRIVACY_NOTICE_VERSION = "recruitment-v1"
 PUBLIC_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}")
 logger = logging.getLogger("recruitrag.api")
 
 
@@ -328,6 +333,7 @@ def _requirements_data(result: ScreeningResult) -> list[dict[str, Any]]:
 
 def create_app(store: RunStore | None = None) -> FastAPI:
     production = _production_settings()
+    public_limits = limits_from_environment()
     run_store = store or store_from_environment()
     if not production:
         run_store.create_schema()
@@ -344,7 +350,8 @@ def create_app(store: RunStore | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def operational_headers(request: Request, call_next):
-        request_id = request.headers.get("x-request-id", "").strip() or uuid.uuid4().hex
+        supplied_id = request.headers.get("x-request-id", "").strip()
+        request_id = supplied_id if REQUEST_ID_PATTERN.fullmatch(supplied_id) else uuid.uuid4().hex
         started = time.monotonic()
         response = await call_next(request)
         elapsed_ms = round((time.monotonic() - started) * 1000, 2)
@@ -365,6 +372,14 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         )
         return response
 
+    @app.exception_handler(SQLAlchemyError)
+    async def database_error(request: Request, error: SQLAlchemyError) -> JSONResponse:
+        # Only the type is logged: driver messages can include row values.
+        original = getattr(error, "orig", None)
+        logger.error("database error method=%s path=%s type=%s cause=%s", request.method, request.url.path,
+                     type(error).__name__, type(original).__name__)
+        return JSONResponse({"detail": "The database could not complete the request. Try again."}, status_code=503)
+
     @app.get("/health")
     def health(request: Request) -> dict[str, str]:
         try:
@@ -374,12 +389,21 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/ready")
-    def readiness(request: Request) -> dict[str, str]:
+    def readiness(request: Request) -> dict[str, Any]:
         try:
             request.app.state.store.check()
         except SQLAlchemyError as error:
             raise HTTPException(503, "RecruitRAG is not ready.") from error
-        return {"status": "ready"}
+        if production:
+            try:
+                protect_payload({"readiness": True})
+            except (RuntimeError, ValueError) as error:
+                raise HTTPException(503, "RecruitRAG encryption configuration is not ready.") from error
+        return {
+            "status": "ready",
+            "database": "ok",
+            "encryption": "ok" if production else "development",
+        }
 
     @app.get("/organizations")
     def list_organizations(
@@ -640,6 +664,25 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         job = tenant_store.get_public_job(public_slug)
         if job is None:
             raise HTTPException(404, "Job not found.")
+        limits = []
+        address = client_address(
+            request.client.host if request.client else None,
+            ",".join(request.headers.getlist("x-forwarded-for")),
+            public_limits.trusted_proxies,
+        )
+        if public_limits.per_client and address:
+            limits.append((f"apply:client:{client_address_hash(address)}", public_limits.per_client))
+        if public_limits.per_organization:
+            limits.append(("apply:organization", public_limits.per_organization))
+        retry_after = tenant_store.consume_rate_limits(limits, WINDOW_SECONDS) if limits else None
+        if retry_after is not None:
+            logger.warning("public application rate limit reached tenant=%s", tenant_id)
+            minutes = max(1, -(-retry_after // 60))
+            raise HTTPException(
+                429,
+                f"Too many applications were submitted. Try again in {minutes} minute{'' if minutes == 1 else 's'}.",
+                headers={"Retry-After": str(retry_after)},
+            )
         filename = PurePosixPath((resume.filename or "resume.txt").replace("\\", "/")).name
         if not filename or len(filename) > 160:
             raise HTTPException(422, "Use a resume filename no longer than 160 characters.")
@@ -915,6 +958,63 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         except (RuntimeError, ValueError) as error:
             raise HTTPException(503, "Candidate identity could not be decrypted.") from error
         return {**profile, "identity": identity}
+
+    @app.get("/candidates/{candidate_id}/export")
+    def export_candidate(
+        candidate_id: str,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            exported = _tenant_store(request, principal).export_candidate_data(candidate_id, principal.subject)
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}, so nothing was exported.") from error
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Some candidate data could not be decrypted, so nothing was exported.") from error
+        if exported is None:
+            raise HTTPException(404, "Candidate not found.")
+        return exported
+
+    @app.get("/candidates/{candidate_id}/screening-matches")
+    def candidate_screening_matches(
+        candidate_id: str,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, int]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            matches = _tenant_store(request, principal).candidate_screening_matches(candidate_id)
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}.") from error
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Candidate data could not be decrypted.") from error
+        if matches is None:
+            raise HTTPException(404, "Candidate not found.")
+        return matches
+
+    @app.delete("/candidates/{candidate_id}", status_code=204)
+    def delete_candidate(
+        candidate_id: str,
+        request: Request,
+        name_matches: Literal["erase", "keep"] | None = None,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> Response:
+        try:
+            deleted = _tenant_store(request, principal).delete_candidate_data(
+                candidate_id, principal.subject, None if name_matches is None else name_matches == "erase",
+            )
+        except PossibleScreeningMatches as error:
+            raise HTTPException(409, f"{error} Nothing was deleted.") from error
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}, so nothing was deleted.") from error
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Some candidate data could not be decrypted, so nothing was deleted.") from error
+        if not deleted:
+            raise HTTPException(404, "Candidate not found.")
+        return Response(status_code=204)
 
     @app.get("/applications/{application_id}/identity")
     def reveal_application_identity(
@@ -1251,7 +1351,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         if not isinstance(event_id, str):
             raise HTTPException(400, "Stripe event ID is missing.")
         processed = request.app.state.store.for_tenant(tenant_id).apply_stripe_event(
-            event_id, event_type, event_object, tenant_id,
+            event_id, event_type, event_object, tenant_id, event.get("created"),
         )
         return {"received": True, "processed": processed}
 
@@ -1648,6 +1748,10 @@ def create_app(store: RunStore | None = None) -> FastAPI:
                 docs[name] = read_bytes(upload.filename or f"resume_{position}.txt", data)
             except ValueError as error:
                 raise HTTPException(400, str(error)) from error
+            if not docs[name].strip():
+                # Scoring an image-only scan would rank the applicant last for no reason.
+                raise HTTPException(422, f"No readable text was found in {upload.filename or name}. "
+                                         "Scanned images need a text-based copy.")
 
         llm = None if offline else get_llm()
         try:
@@ -1731,13 +1835,10 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             agent.history.extend(payload["conversation"])
         answer = agent.ask(req.question)
         if llm is not None:
-            payload["conversation"] = agent.history[1:]
-            if not tenant_store.update_payload(
-                req.session_id,
-                principal.subject,
-                protect_payload(payload),
+            if not tenant_store.save_conversation(
+                req.session_id, principal.subject, agent.history[1:], set(payload["redacted_documents"]),
             ):
-                raise HTTPException(404, "Screening run not found or expired.")
+                raise HTTPException(404, "Screening run was changed, deleted or has expired. Ask again.")
         return {"answer": answer}
 
     @app.get("/admin/audit")

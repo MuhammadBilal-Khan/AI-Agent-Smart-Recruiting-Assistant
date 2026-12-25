@@ -113,6 +113,7 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
     const data = await response.json().catch(() => null);
     throw new Error(typeof data?.detail === "string" ? data.detail : `Request failed (${response.status})`);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -572,6 +573,28 @@ export default function Workspace() {
         <p><strong>{candidateProfile.identity.name}</strong></p>
         <p>{candidateProfile.identity.email}</p>
         {candidateProfile.identity.phone && <p>{candidateProfile.identity.phone}</p>}
+        {selectedOrganization?.role === "admin" && <div className="row">
+          <button className="secondary" disabled={busy} onClick={() => void action(async () => {
+            const exported = await api<Record<string, unknown>>(`/candidates/${candidateProfile.candidate_id}/export`);
+            const url = URL.createObjectURL(new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" }));
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `candidate-${candidateProfile.candidate_id}.json`;
+            link.click();
+            URL.revokeObjectURL(url);
+          }, "Candidate data export downloaded.")}>Export candidate data</button>
+          <button className="danger" disabled={busy} onClick={() => {
+            if (!window.confirm("Permanently delete this candidate's identity, documents, interviews, feedback, messages, offers, tasks and saved screening results with the same email or phone? Active applications will be withdrawn. This cannot be undone.")) return;
+            void action(async () => {
+              const path = `/candidates/${candidateProfile.candidate_id}`;
+              const { name_only_runs: sameName } = await api<{ name_only_runs: number }>(`${path}/screening-matches`);
+              const choice = sameName && window.confirm(`${sameName} saved screening result(s) contain someone with the same name but different or missing contact details. OK deletes those resumes too. Cancel keeps them, and still deletes everything else.`) ? "erase" : "keep";
+              await api<void>(`${path}${sameName ? `?name_matches=${choice}` : ""}`, { method: "DELETE" });
+              setCandidateProfile(null);
+              setCandidates(await api<Candidate[]>("/candidates?limit=100"));
+            }, "Candidate data deleted.");
+          }}>Delete candidate data</button>
+        </div>}
         <h3>Application history</h3>
         {candidateProfile.applications.map(application => <div className="item row" key={application.application_id}>
           <strong>{application.requisition_title}</strong>

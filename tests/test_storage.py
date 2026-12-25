@@ -1,8 +1,31 @@
 from cryptography.fernet import Fernet
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import select
 
 from recruitrag.privacy import protect_payload, unprotect_payload
 from recruitrag.storage import AuditEvent, RunStore, ScreeningRun
+
+
+def test_clean_sqlite_migration_round_trip():
+    with TemporaryDirectory() as directory:
+        database_path = Path(directory) / "migration-test.db"
+        config = Config("alembic.ini")
+        config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path}")
+        previous = os.environ.get("MIGRATION_DATABASE_URL")
+        os.environ["MIGRATION_DATABASE_URL"] = f"sqlite:///{database_path}"
+        try:
+            command.upgrade(config, "head")
+            command.downgrade(config, "base")
+            command.upgrade(config, "head")
+        finally:
+            if previous is None:
+                os.environ.pop("MIGRATION_DATABASE_URL", None)
+            else:
+                os.environ["MIGRATION_DATABASE_URL"] = previous
 
 
 def test_runs_persist_encrypted_payload_and_audit_identity_reveals():

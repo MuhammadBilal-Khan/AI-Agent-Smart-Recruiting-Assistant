@@ -9,7 +9,7 @@ from .embeddings import Embedder, get_embedder
 from .index import VectorIndex
 from .jd import parse_jd, refine_with_llm
 from .models import Candidate, CandidateScore, Requirement
-from .privacy import extract_contact, guess_name, redact
+from .privacy import extract_contact, find_name, guess_name, redact
 from .scoring import score_candidate
 from .skills import estimate_years, extract_skills
 
@@ -81,6 +81,7 @@ def screen(
         raise ValueError("Could not find any requirements in the job description. Add bullet points under a 'Requirements' heading.")
 
     candidates: dict[str, Candidate] = {}
+    unsure: list[str] = []
     source_documents = sorted(resumes.items(), key=lambda item: item[0].casefold()) if blind else resumes.items()
     for source_id, raw in source_documents:
         candidate_id = f"candidate_{uuid.uuid4().hex[:8]}" if blind else source_id
@@ -89,6 +90,8 @@ def screen(
         candidate = build_candidate(candidate_id, raw, blind)
         if blind:
             candidate.contact["source_file"] = source_id
+            if not find_name(raw)[1]:
+                unsure.append(candidate_id)
         candidates[candidate_id] = candidate
     embedder = embedder or get_embedder(backend)
     index = VectorIndex(embedder)
@@ -104,5 +107,7 @@ def screen(
         notes.append("Scored with the offline TF-IDF backend. Set OPENAI_API_KEY for semantic embeddings.")
     if blind:
         notes.append("Blind screening on: candidate IDs are anonymous and names, contact details, links and gender cues were redacted before scoring.")
+    if unsure:
+        notes.append(f"Check these resumes: no name could be identified with confidence, so it may still be visible in {', '.join(unsure)}.")
     notes.append("Scores rank candidates for human review; they are not a hiring decision.")
     return ScreeningResult(title, jd_text, reqs, min_years, candidates, scores, index, embedder.name, blind, notes)

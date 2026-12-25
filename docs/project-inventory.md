@@ -46,8 +46,8 @@ The current product still includes the original blind resume-screening and Strea
 
 Verified in this assessment:
 
-- `uv run pytest -q`: **57 passed, 1 skipped**.
-- `uv run alembic heads`: one migration head, **`20261223_0019`**.
+- `uv run pytest -q`: **141 passed, 1 skipped**.
+- `uv run alembic heads`: one migration head, **`20261225_0022`**.
 - The complete Alembic chain upgrades successfully on temporary SQLite and on disposable PostgreSQL 17.
 - `scripts/run_postgres_rls.ps1` passed: application role restrictions, tenant-scoped reads, empty no-context reads, rejected cross-tenant writes, self-service organization creation, and email-bound single-use invitation acceptance.
 - Frontend dependencies installed from the frozen lockfile with Node.js **24.24.0** and pnpm **11.25.0**.

@@ -76,6 +76,8 @@ h3 { font-size:1rem; letter-spacing:-.02em; margin-bottom:.65rem; }
 .card-heading p { color:var(--muted); margin-top:4px; }
 .secondary { background:#f0f3ff; color:#344bb7; border-color:#e0e6ff; }
 .secondary:hover { background:#e3e9ff; }
+.danger { background:#fff1f2; color:#b42318; border-color:#fecdd3; }
+.danger:hover { background:#ffe4e6; }
 .table-wrap { overflow-x:auto; }
 table { border-collapse:collapse; width:100%; text-align:left; }
 th { background:#f5f7fb; color:#64748b; font-size:.73rem; text-transform:uppercase; letter-spacing:.07em; font-weight:750; }
