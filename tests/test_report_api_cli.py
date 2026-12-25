@@ -147,3 +147,39 @@ def test_api(jd_text, resumes, monkeypatch):
     assert any(event["event_type"] == "identity.revealed" for event in client.get("/admin/audit").json())
     bad = client.post("/screen", data={"job_description": jd_text}, files=[("resumes", ("x.exe", b"hi", "application/octet-stream"))])
     assert bad.status_code == 400
+
+
+def test_csv_export_neutralizes_spreadsheet_formulas(tmp_path):
+    from recruitrag.pipeline import screen
+    from recruitrag.report import to_csv
+
+    result = screen("Engineer\nRequirements:\n- Python", {"=HYPERLINK(1)": "Python"}, backend="tfidf", blind=False)
+    assert "'=HYPERLINK(1)" in to_csv(result, tmp_path / "out.csv").read_text(encoding="utf-8")
+
+
+def test_unreadable_resumes_database_errors_and_request_ids():
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+
+    from recruitrag.api import create_app
+    from recruitrag.storage import RunStore
+
+    store = RunStore("sqlite://", "default")
+    store.create_schema()
+    app = create_app(store)
+
+    @app.get("/broken")
+    def broken():
+        raise OperationalError("SELECT private", {}, Exception("private"))
+
+    try:
+        with TestClient(app) as client:
+            response = client.post("/screen", data={"job_description": "Engineer\nRequirements:\n- Python"},
+                                   files=[("resumes", ("scan.txt", b"   \n"))])
+            assert response.status_code == 422 and "scan.txt" in response.json()["detail"]
+            failed = client.get("/broken", headers={"X-Request-ID": "bad id " + "x" * 300})
+            assert failed.status_code == 503 and "private" not in failed.text
+            assert len(failed.headers["X-Request-ID"]) == 32
+            assert client.get("/health", headers={"X-Request-ID": "trace-1"}).headers["X-Request-ID"] == "trace-1"
+    finally:
+        store.engine.dispose()

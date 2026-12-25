@@ -10,10 +10,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, event, func, select, text, update
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, delete, event, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.exc import SQLAlchemyError
+
+from .privacy import protect_payload, unprotect_payload
 
 
 class Base(DeclarativeBase):
@@ -492,6 +496,16 @@ class StripeWebhookEvent(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class RateLimitCounter(Base):
+    """Requests counted in one fixed time window for one hashed client or organization."""
+
+    __tablename__ = "rate_limit_counters"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.tenant_id", ondelete="CASCADE"), primary_key=True)
+    bucket: Mapped[str] = mapped_column(String(100), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer)
+
+
 class PilotFeedback(Base):
     __tablename__ = "pilot_feedback"
     feedback_id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -868,11 +882,18 @@ class RunStore:
             raise ValueError("Unknown membership status.")
         now = datetime.now(timezone.utc)
         with self._sessions.begin() as session:
-            session.execute(
-                select(Tenant.tenant_id)
-                .where(Tenant.tenant_id == self.organization_id, Tenant.status == "active")
+            # Lock the administrators, in a stable order, so two concurrent
+            # demotions cannot leave the organization without one.
+            session.scalars(
+                select(TenantMembership.membership_id)
+                .where(
+                    TenantMembership.tenant_id == self.organization_id,
+                    TenantMembership.role == "admin",
+                    TenantMembership.status == "active",
+                )
+                .order_by(TenantMembership.membership_id)
                 .with_for_update()
-            ).scalar_one_or_none()
+            ).all()
             membership = session.scalar(
                 select(TenantMembership).where(
                     TenantMembership.tenant_id == self.organization_id,
@@ -1248,6 +1269,39 @@ class RunStore:
                 })
             return self._requisition_dict(requisition)
 
+    def consume_rate_limits(
+        self, limits: list[tuple[str, int]], window_seconds: int, now: datetime | None = None,
+    ) -> int | None:
+        """Count one request against each ``(bucket, limit)``, stopping at the first that is full.
+
+        Returns None when allowed, otherwise the seconds until the window resets.
+        The increment is a single atomic upsert, so concurrent API processes
+        cannot let extra requests through.
+        """
+        now = now or datetime.now(timezone.utc)
+        elapsed = int(now.timestamp()) % window_seconds
+        window_start = now.replace(microsecond=0) - timedelta(seconds=elapsed)
+        insert = postgresql_insert if self.engine.dialect.name == "postgresql" else sqlite_insert
+        with self._sessions.begin() as session:
+            for bucket, limit in limits:
+                count = session.scalar(
+                    insert(RateLimitCounter)
+                    .values(tenant_id=self.organization_id, bucket=bucket, window_start=window_start, count=1)
+                    .on_conflict_do_update(
+                        index_elements=["tenant_id", "bucket", "window_start"],
+                        set_={"count": RateLimitCounter.count + 1},
+                    )
+                    .returning(RateLimitCounter.count)
+                )
+                if count == 1:
+                    session.execute(delete(RateLimitCounter).where(
+                        RateLimitCounter.tenant_id == self.organization_id,
+                        RateLimitCounter.window_start < window_start,
+                    ).execution_options(synchronize_session=False))
+                if count > limit:
+                    return window_seconds - elapsed
+        return None
+
     def list_public_jobs(self) -> list[dict[str, Any]]:
         with self._sessions() as session:
             tenant = session.scalar(select(Tenant).where(
@@ -1566,6 +1620,286 @@ class RunStore:
                 ],
             }
 
+    def export_candidate_data(self, candidate_id: str, actor_sub: str) -> dict[str, Any] | None:
+        """Return the tenant-owned applicant data for an authorized export."""
+        with self._sessions.begin() as session:
+            candidate = session.scalar(select(CandidateRecord).where(
+                CandidateRecord.tenant_id == self.organization_id,
+                CandidateRecord.candidate_id == candidate_id,
+                CandidateRecord.deleted_at.is_(None),
+            ))
+            if candidate is None:
+                return None
+
+            applications = session.execute(
+                select(Application, Requisition.title)
+                .join(
+                    Requisition,
+                    (Requisition.tenant_id == Application.tenant_id)
+                    & (Requisition.requisition_id == Application.requisition_id),
+                )
+                .where(
+                    Application.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate_id,
+                )
+                .order_by(Application.created_at.desc())
+            ).all()
+
+            documents = session.scalars(select(CandidateDocument).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.candidate_id == candidate_id,
+            ).order_by(CandidateDocument.created_at.desc())).all()
+
+            interviews = session.scalars(
+                select(Interview)
+                .join(Application, (Application.tenant_id == Interview.tenant_id)
+                      & (Application.application_id == Interview.application_id))
+                .where(
+                    Interview.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate_id,
+                )
+                .order_by(Interview.starts_at.desc())
+            ).all()
+
+            communications = session.scalars(
+                select(CandidateCommunication)
+                .join(Application, (Application.tenant_id == CandidateCommunication.tenant_id)
+                      & (Application.application_id == CandidateCommunication.application_id))
+                .where(
+                    CandidateCommunication.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate_id,
+                )
+                .order_by(CandidateCommunication.created_at.desc())
+            ).all()
+
+            application_ids = [application.application_id for application, _ in applications]
+            feedback = {row.interview_id: row for row in session.scalars(select(InterviewFeedback).where(
+                InterviewFeedback.tenant_id == self.organization_id,
+                InterviewFeedback.interview_id.in_([interview.interview_id for interview in interviews]),
+            ))}
+            offers = session.scalars(select(Offer).where(
+                Offer.tenant_id == self.organization_id, Offer.application_id.in_(application_ids),
+            ).order_by(Offer.created_at.desc())).all()
+            tasks = session.scalars(select(RecruitingTask).where(
+                RecruitingTask.tenant_id == self.organization_id, RecruitingTask.application_id.in_(application_ids),
+            ).order_by(RecruitingTask.created_at.desc())).all()
+            external_references = session.scalars(select(ExternalApplication).where(
+                ExternalApplication.tenant_id == self.organization_id,
+                ExternalApplication.application_id.in_(application_ids),
+            )).all()
+
+            identity = unprotect_payload(candidate.identity_encrypted)
+            screening_runs = [
+                {
+                    "run_id": run.run_id,
+                    "job_title": run.job_title,
+                    "created_at": run.created_at.isoformat(),
+                    "contact": payload["identities"][key],
+                    "redacted_text": payload.get("redacted_documents", {}).get(key),
+                    "assessment": payload.get("result", {}).get("details", {}).get(key),
+                }
+                for run, payload, keys in self._screening_runs_for_email(session, identity.get("email"))
+                for key in keys
+            ]
+            exported_documents = []
+            for document in documents:
+                exported_documents.append({
+                    "document_id": document.document_id,
+                    "text": unprotect_payload(document.content_encrypted),
+                    "created_at": document.created_at.isoformat(),
+                })
+
+            result = {
+                "candidate_id": candidate.candidate_id,
+                "identity": identity,
+                "created_at": candidate.created_at.isoformat(),
+                "applications": [
+                    {**self._application_dict(application), "requisition_title": title}
+                    for application, title in applications
+                ],
+                "documents": exported_documents,
+                "interviews": [
+                    {
+                        "interview_id": interview.interview_id,
+                        "interviewer": interview.interviewer,
+                        "criteria": interview.criteria,
+                        "starts_at": interview.starts_at.isoformat(),
+                        "ends_at": interview.ends_at.isoformat(),
+                        "status": interview.status,
+                        "feedback": {
+                            "ratings": feedback[interview.interview_id].ratings,
+                            "notes": feedback[interview.interview_id].notes,
+                            "recorded_at": feedback[interview.interview_id].recorded_at.isoformat(),
+                        } if interview.interview_id in feedback else None,
+                    }
+                    for interview in interviews
+                ],
+                "communications": [
+                    {
+                        "communication_id": communication.communication_id,
+                        "channel": communication.channel,
+                        "subject": communication.subject,
+                        "body": unprotect_payload(communication.body_encrypted).get("body"),
+                        "status": communication.status,
+                        "created_at": communication.created_at.isoformat(),
+                        "sent_at": communication.sent_at.isoformat() if communication.sent_at else None,
+                    }
+                    for communication in communications
+                ],
+                "offers": [
+                    {**self._offer_dict(offer), "terms": unprotect_payload(offer.terms_encrypted).get("terms")}
+                    for offer in offers
+                ],
+                "tasks": [self._task_dict(task) for task in tasks],
+                "external_references": [
+                    {
+                        "provider": reference.provider,
+                        "external_id": reference.external_id,
+                        "application_id": reference.application_id,
+                    }
+                    for reference in external_references
+                ],
+                "screening_runs": screening_runs,
+            }
+            self._add_event(session, actor_sub, "candidate.exported", None, {
+                "candidate_id": candidate_id,
+                "application_count": len(applications),
+                "document_count": len(documents),
+                "screening_run_count": len(screening_runs),
+            })
+            return result
+
+    def _screening_runs_for_email(
+        self, session: Session, email: str | None,
+    ) -> list[tuple[ScreeningRun, dict[str, Any], list[str]]]:
+        """Saved screening runs holding a resume with this email address.
+
+        Runs are not linked to candidate records, so their encrypted payloads
+        have to be read. A run that cannot be decrypted raises: reporting a
+        complete export or erasure without checking it would be untrue.
+        """
+        wanted = (email or "").strip().casefold()
+        if not wanted:
+            return []
+        matches = []
+        for run in session.scalars(select(ScreeningRun).where(
+            ScreeningRun.organization_id == self.organization_id,
+        ).execution_options(yield_per=20)):
+            payload = unprotect_payload(run.payload_encrypted)
+            keys = [
+                key for key, contact in payload.get("identities", {}).items()
+                if str(contact.get("email", "")).strip().casefold() == wanted
+            ]
+            if keys:
+                matches.append((run, payload, keys))
+        return matches
+
+    def _erase_from_screening_runs(self, session: Session, email: str | None) -> int:
+        matches = self._screening_runs_for_email(session, email)
+        for run, payload, keys in matches:
+            erased = set(keys)
+            remaining = {key: text for key, text in payload.get("redacted_documents", {}).items() if key not in erased}
+            if not remaining:
+                session.delete(run)
+                continue
+            result = payload.get("result", {})
+            payload["redacted_documents"] = remaining
+            payload["identities"] = {k: v for k, v in payload["identities"].items() if k not in erased}
+            # Saved answers can quote the erased resume.
+            payload["conversation"] = []
+            result["details"] = {k: v for k, v in result.get("details", {}).items() if k not in erased}
+            result["ranking"] = [
+                {**row, "rank": rank}
+                for rank, row in enumerate(
+                    (row for row in result.get("ranking", []) if row.get("candidate") not in erased), 1,
+                )
+            ]
+            run.payload_encrypted = protect_payload(payload)
+            run.candidate_count = len(remaining)
+        return len(matches)
+
+    def delete_candidate_data(self, candidate_id: str, actor_sub: str) -> bool:
+        """Erase an applicant's personal data, keeping a de-identified application record.
+
+        The application rows survive without identity so hiring counts stay
+        correct, and an external reference stays as a suppression marker so a
+        connector cannot silently re-import the erased person.
+        """
+        with self._sessions.begin() as session:
+            candidate = session.scalar(select(CandidateRecord).where(
+                CandidateRecord.tenant_id == self.organization_id,
+                CandidateRecord.candidate_id == candidate_id,
+                CandidateRecord.deleted_at.is_(None),
+            ).with_for_update())
+            if candidate is None:
+                return False
+
+            now = datetime.now(timezone.utc)
+            identity = unprotect_payload(candidate.identity_encrypted)
+            erased = {"screening_runs": self._erase_from_screening_runs(session, identity.get("email"))}
+
+            application_ids = select(Application.application_id).where(
+                Application.tenant_id == self.organization_id,
+                Application.candidate_id == candidate_id,
+            )
+            interview_ids = select(Interview.interview_id).where(
+                Interview.tenant_id == self.organization_id,
+                Interview.application_id.in_(application_ids),
+            )
+            document_ids = select(CandidateDocument.document_id).where(
+                CandidateDocument.tenant_id == self.organization_id,
+                CandidateDocument.candidate_id == candidate_id,
+            )
+            # Children first: SQLite does not enforce the cascading foreign keys.
+            for name, model, condition in (
+                ("interview_feedback", InterviewFeedback, InterviewFeedback.interview_id.in_(interview_ids)),
+                ("interviews", Interview, Interview.application_id.in_(application_ids)),
+                ("communications", CandidateCommunication, CandidateCommunication.application_id.in_(application_ids)),
+                ("offers", Offer, Offer.application_id.in_(application_ids)),
+                ("tasks", RecruitingTask, RecruitingTask.application_id.in_(application_ids)),
+                ("document_skills", DocumentSkill, DocumentSkill.document_id.in_(document_ids)),
+                ("documents", CandidateDocument, CandidateDocument.candidate_id == candidate_id),
+            ):
+                erased[name] = session.execute(
+                    delete(model)
+                    .where(model.tenant_id == self.organization_id, condition)
+                    .execution_options(synchronize_session=False)
+                ).rowcount
+
+            session.execute(
+                update(Application)
+                .where(
+                    Application.tenant_id == self.organization_id,
+                    Application.candidate_id == candidate_id,
+                    Application.status == "active",
+                )
+                .values(status="withdrawn", updated_at=now)
+            )
+            candidate.deleted_at = now
+            candidate.identity_encrypted = ""
+            candidate.identity_key_hash = None
+            self._add_event(session, actor_sub, "candidate.deleted", None, {
+                "candidate_id": candidate_id,
+                "deleted_at": now.isoformat(),
+                "erased": erased,
+            })
+            return True
+
+    def _application_accepts_records(self, session: Session, application_id: str) -> bool:
+        """Whether an application exists and its candidate has not been erased."""
+        # The lock makes a concurrent erasure wait, then remove what was just added.
+        return session.scalar(
+            select(CandidateRecord.candidate_id)
+            .join(Application, (Application.tenant_id == CandidateRecord.tenant_id)
+                  & (Application.candidate_id == CandidateRecord.candidate_id))
+            .where(
+                Application.tenant_id == self.organization_id,
+                Application.application_id == application_id,
+                CandidateRecord.deleted_at.is_(None),
+            )
+            .with_for_update(of=CandidateRecord)
+        ) is not None
+
     def get_application_identity(self, application_id: str, actor_sub: str) -> str | None:
         with self._sessions.begin() as session:
             application = session.scalar(select(Application).where(
@@ -1695,7 +2029,7 @@ class RunStore:
             candidate = session.scalar(select(CandidateRecord).where(
                 CandidateRecord.tenant_id == self.organization_id,
                 CandidateRecord.candidate_id == candidate_id, CandidateRecord.deleted_at.is_(None),
-            ))
+            ).with_for_update())
             if candidate is None:
                 return None
             document = CandidateDocument(document_id=uuid.uuid4().hex, tenant_id=self.organization_id,
@@ -1873,11 +2207,11 @@ class RunStore:
     def schedule_interview(self, application_id: str, interviewer: str, starts_at: datetime,
                            ends_at: datetime, criteria: list[str], actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
+            if not self._application_accepts_records(session, application_id):
+                return None
             application = session.scalar(select(Application).where(
                 Application.tenant_id == self.organization_id, Application.application_id == application_id,
             ))
-            if application is None:
-                return None
             if application.status != "active":
                 raise RequisitionConflict("Only active applications can be scheduled.")
             overlap = session.scalar(select(Interview.interview_id).where(
@@ -1982,9 +2316,7 @@ class RunStore:
 
     def create_task(self, application_id: str, title: str, due_at: datetime, actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
-            exists = session.scalar(select(Application.application_id).where(
-                Application.tenant_id == self.organization_id, Application.application_id == application_id))
-            if exists is None:
+            if not self._application_accepts_records(session, application_id):
                 return None
             row = RecruitingTask(task_id=uuid.uuid4().hex, tenant_id=self.organization_id,
                                  application_id=application_id, title=title, due_at=due_at,
@@ -2384,11 +2716,16 @@ class RunStore:
                 session.add(account)
                 session.flush()
 
+            previous_subscription = account.stripe_subscription_id
             if event_type == "checkout.session.completed":
                 account.stripe_customer_id = self._stripe_object_id(event_object.get("customer"))
                 account.stripe_subscription_id = self._stripe_object_id(event_object.get("subscription"))
                 account.stripe_price_id = event_object.get("metadata", {}).get("price_id")
-                if account.stripe_subscription_id:
+                # Stripe does not guarantee event order: keep a status that a
+                # subscription event has already reported for this subscription.
+                if account.stripe_subscription_id and (
+                    account.subscription_status is None or account.stripe_subscription_id != previous_subscription
+                ):
                     account.subscription_status = "pending"
             elif event_type.startswith("customer.subscription."):
                 account.stripe_customer_id = self._stripe_object_id(event_object.get("customer")) or account.stripe_customer_id
@@ -2397,8 +2734,13 @@ class RunStore:
                 items = event_object.get("items", {}).get("data", [])
                 if items:
                     account.stripe_price_id = items[0].get("price", {}).get("id")
-                account.current_period_start = self._stripe_timestamp(event_object.get("current_period_start"))
-                account.current_period_end = self._stripe_timestamp(event_object.get("current_period_end"))
+                # Newer Stripe API versions report the period on each item.
+                period = {**(items[0] if items else {}), **{
+                    key: event_object[key] for key in ("current_period_start", "current_period_end")
+                    if event_object.get(key) is not None
+                }}
+                account.current_period_start = self._stripe_timestamp(period.get("current_period_start"))
+                account.current_period_end = self._stripe_timestamp(period.get("current_period_end"))
                 account.cancel_at_period_end = bool(event_object.get("cancel_at_period_end", False))
             elif event_type.startswith("invoice."):
                 invoice_id = self._stripe_object_id(event_object.get("id"))
@@ -2521,6 +2863,8 @@ class RunStore:
             ))
             if application is None:
                 raise ValueError("Automation application no longer exists.")
+            if not self._application_accepts_records(session, application_id):
+                return 0  # the candidate was erased after this job was queued
             existing = session.scalar(select(RecruitingTask.task_id).where(
                 RecruitingTask.tenant_id == self.organization_id,
                 RecruitingTask.application_id == application_id,
@@ -2566,10 +2910,10 @@ class RunStore:
 
     def create_offer(self, application_id: str, terms: str, actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
+            if not self._application_accepts_records(session, application_id):
+                return None
             application = session.scalar(select(Application).where(Application.tenant_id == self.organization_id,
                                                                    Application.application_id == application_id))
-            if application is None:
-                return None
             if application.status != "active":
                 raise RequisitionConflict("Offers require an active application.")
             now = datetime.now(timezone.utc)
@@ -2588,11 +2932,7 @@ class RunStore:
     def create_communication(self, application_id: str, channel: str, subject: str,
                              body: str, actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
-            application = session.scalar(select(Application.application_id).where(
-                Application.tenant_id == self.organization_id,
-                Application.application_id == application_id,
-            ))
-            if application is None:
+            if not self._application_accepts_records(session, application_id):
                 return None
             now = datetime.now(timezone.utc)
             row = CandidateCommunication(

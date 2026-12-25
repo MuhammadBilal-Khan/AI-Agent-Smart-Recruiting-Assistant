@@ -86,3 +86,26 @@ def test_stripe_webhook_signature_and_invoice_event_are_idempotent(monkeypatch):
             assert billing["invoices"][0]["amount_paid"] == 12500
     finally:
         store.engine.dispose()
+
+
+def test_subscription_status_survives_out_of_order_checkout_event():
+    store = RunStore("sqlite://", "default")
+    store.create_schema()
+    try:
+        store.apply_stripe_event("evt_1", "customer.subscription.created", {
+            "id": "sub_1", "customer": "cus_1", "status": "active",
+            "items": {"data": [{"price": {"id": "price_1"}, "current_period_start": 1_700_000_000,
+                                "current_period_end": 1_702_592_000}]},
+        }, "default")
+        store.apply_stripe_event("evt_2", "checkout.session.completed", {
+            "customer": "cus_1", "subscription": "sub_1", "metadata": {"price_id": "price_1"},
+        }, "default")
+        subscription = store.billing_summary()["subscription"]
+        assert subscription["status"] == "active"
+        assert subscription["current_period_end"].startswith("2023-12-14")
+        store.apply_stripe_event("evt_3", "checkout.session.completed", {
+            "customer": "cus_1", "subscription": "sub_2", "metadata": {},
+        }, "default")
+        assert store.billing_summary()["subscription"]["status"] == "pending"
+    finally:
+        store.engine.dispose()

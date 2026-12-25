@@ -17,6 +17,8 @@ This checklist is an operational gate, not a production-readiness certification.
 - [ ] Dependency and container vulnerability review completed.
 - [ ] Tenant-isolation tests pass for every API, worker, export, document, and webhook path.
 - [ ] Applicant consent, notice, retention, export, correction, and deletion workflows approved.
+- [ ] Candidate export and deletion behavior exercise passed; backup, retention, and vendor deletion propagation are reconciled.
+- [ ] Load balancer sets `X-Forwarded-For` and caps request size, `TRUSTED_PROXY_CIDRS` lists every proxy, and a `429` is confirmed separately from two client networks.
 - [ ] Production audit review and support-access policy approved.
 - [ ] AI quality, fairness, uncertainty, and human-review controls evaluated.
 

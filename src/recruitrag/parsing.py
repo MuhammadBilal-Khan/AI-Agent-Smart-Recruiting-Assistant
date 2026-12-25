@@ -14,6 +14,83 @@ MAX_DOCX_ENTRIES = 1000
 MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 
 
+def _read_pdf(p: Path) -> str:
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
+
+    # Damaged files surface as many exception types inside pypdf.
+    unreadable = (PyPdfError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError)
+    try:
+        reader = PdfReader(str(p))
+        page_count = len(reader.pages)
+    except unreadable as error:
+        raise ValueError(f"{p.name} is not a readable PDF document.") from error
+    if page_count > MAX_PDF_PAGES:
+        raise ValueError(f"{p.name} exceeds the {MAX_PDF_PAGES}-page PDF limit.")
+    try:
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+    except unreadable as error:
+        raise ValueError(f"{p.name} is not a readable PDF document.") from error
+
+
+def _docx_lines(container, seen: set) -> list[str]:
+    """Paragraphs and table cells in reading order; many resumes are laid out in tables."""
+    from docx.table import Table
+
+    lines: list[str] = []
+    for block in container.iter_inner_content():
+        if not isinstance(block, Table):
+            lines.append(block.text)
+            continue
+        for row in block.rows:
+            cells: list[list[str]] = []
+            for cell in row.cells:
+                if cell._tc in seen:  # merged cells are reported once per grid column
+                    continue
+                seen.add(cell._tc)
+                content = [line for line in _docx_lines(cell, seen) if line.strip()]
+                if content:
+                    cells.append(content)
+            if all(len(cell) == 1 for cell in cells):
+                lines.append(" | ".join(cell[0] for cell in cells))
+            else:
+                lines.extend(line for cell in cells for line in cell)
+    return lines
+
+
+def _read_docx(p: Path) -> str:
+    import docx
+    from docx.opc.exceptions import PackageNotFoundError
+    from lxml.etree import LxmlError
+
+    try:
+        with ZipFile(p) as archive:
+            entries = archive.infolist()
+    except BadZipFile as error:
+        raise ValueError(f"{p.name} is not a valid DOCX document.") from error
+    if len(entries) > MAX_DOCX_ENTRIES or sum(entry.file_size for entry in entries) > MAX_DOCX_UNCOMPRESSED_BYTES:
+        raise ValueError(f"{p.name} contains too much uncompressed document data.")
+    try:
+        document = docx.Document(str(p))
+        seen: set = set()
+        lines: list[str] = []
+        for section in document.sections:  # contact details are often in the page header
+            if not section.header.is_linked_to_previous:
+                lines.extend(_docx_lines(section.header, seen))
+        return "\n".join(lines + _docx_lines(document, seen))
+    except (PackageNotFoundError, BadZipFile, LxmlError, KeyError, ValueError, AttributeError, RecursionError) as error:
+        raise ValueError(f"{p.name} is not a valid DOCX document.") from error
+
+
+def _decode_text(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="ignore")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="ignore")
+
+
 def read_file(path: str | Path) -> str:
     p = Path(path)
     ext = p.suffix.lower()
@@ -22,34 +99,11 @@ def read_file(path: str | Path) -> str:
     if p.stat().st_size > MAX_UPLOAD_BYTES:
         raise ValueError(f"{p.name} exceeds the {MAX_UPLOAD_BYTES // 1024 // 1024} MB file limit.")
     if ext == ".pdf":
-        from pypdf import PdfReader
-        from pypdf.errors import FileNotDecryptedError, PdfReadError
-
-        try:
-            reader = PdfReader(str(p))
-            if len(reader.pages) > MAX_PDF_PAGES:
-                raise ValueError(f"{p.name} exceeds the {MAX_PDF_PAGES}-page PDF limit.")
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
-        except (FileNotDecryptedError, PdfReadError) as error:
-            raise ValueError(f"{p.name} is not a readable PDF document.") from error
+        text = _read_pdf(p)
     elif ext == ".docx":
-        import docx
-        from docx.opc.exceptions import PackageNotFoundError
-
-        try:
-            with ZipFile(p) as archive:
-                entries = archive.infolist()
-                if len(entries) > MAX_DOCX_ENTRIES or sum(entry.file_size for entry in entries) > MAX_DOCX_UNCOMPRESSED_BYTES:
-                    raise ValueError(f"{p.name} contains too much uncompressed document data.")
-        except BadZipFile as e:
-            raise ValueError(f"{p.name} is not a valid DOCX document.") from e
-        try:
-            d = docx.Document(str(p))
-        except PackageNotFoundError as error:
-            raise ValueError(f"{p.name} is not a valid DOCX document.") from error
-        text = "\n".join(par.text for par in d.paragraphs)
+        text = _read_docx(p)
     else:
-        text = p.read_text(encoding="utf-8", errors="ignore")
+        text = _decode_text(p.read_bytes())
     return clean_text(text)
 
 

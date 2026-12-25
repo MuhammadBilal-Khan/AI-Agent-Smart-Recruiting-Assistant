@@ -27,3 +27,16 @@ def test_years_present_and_stated_fallback():
     assert estimate_years("Engineer 2024 – Present", today=date(2026, 6, 1)) == 2.5
     assert estimate_years("Over 7 years of experience in sales") == 7.0
     assert estimate_years("No dates here") == 0.0
+
+
+def test_years_use_months_and_numeric_dates():
+    today = date(2026, 6, 1)
+    assert estimate_years("Dev, Nov 2022 - Jan 2023", today=today) == 0.2
+    assert estimate_years("Dev 03/2020 - 02/2021", today=today) == 1.0
+
+
+def test_years_skip_education_sections_and_future_dates():
+    today = date(2026, 6, 1)
+    text = "EDUCATION\nComputer Science\n2014 - 2018\nWORK EXPERIENCE\nDeveloper\n2020 - 2022"
+    assert estimate_years(text, today=today) == 2.0
+    assert estimate_years("Dev 2030 - 2035", today=today) == 0.0

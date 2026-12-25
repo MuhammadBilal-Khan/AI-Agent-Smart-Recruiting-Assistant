@@ -20,6 +20,9 @@ async function handle(request: NextRequest, context: RouteContext) {
   const headers = new Headers({ Accept: "application/json" });
   const contentType = request.headers.get("content-type");
   if (contentType) headers.set("Content-Type", contentType);
+  // The API rate-limits applications by this address when it trusts this server.
+  const forwardedFor = request.headers.get("x-forwarded-for");
+  if (forwardedFor) headers.set("X-Forwarded-For", forwardedFor);
   const init: RequestInit & { duplex?: "half" } = {
     method: request.method,
     headers,
@@ -43,6 +46,8 @@ async function handle(request: NextRequest, context: RouteContext) {
   const responseHeaders = new Headers({ "Cache-Control": "no-store" });
   const upstreamContentType = upstream.headers.get("content-type");
   if (upstreamContentType) responseHeaders.set("Content-Type", upstreamContentType);
+  const retryAfter = upstream.headers.get("retry-after");
+  if (retryAfter) responseHeaders.set("Retry-After", retryAfter);
   return new Response(upstream.body, {
     status: upstream.status,
     headers: responseHeaders,

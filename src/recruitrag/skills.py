@@ -117,31 +117,60 @@ def extract_skills(text: str) -> list[str]:
 
 # ---- years of experience -------------------------------------------------
 
-_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec"
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = rf"(?:(?P<{{0}}_name>{'|'.join(_MONTHS)})[a-z]*\.?,?\s+|(?P<{{0}}_num>0?[1-9]|1[0-2])[/.])?"
 _RANGE = re.compile(
-    rf"(?:(?:{_MONTHS})[a-z]*\.?\s+)?((?:19|20)\d{{2}})\s*(?:-|–|—|to)\s*"
-    rf"(?:(?:(?:{_MONTHS})[a-z]*\.?\s+)?((?:19|20)\d{{2}})|(present|current|now|ongoing))",
+    rf"(?<![\w/]){_MONTH.format('start')}(?P<start>(?:19|20)\d{{2}})\s*(?:-|\u2013|\u2014|to|until)\s*"
+    rf"(?:{_MONTH.format('end')}(?P<end>(?:19|20)\d{{2}})(?!\d)|(?P<present>present|current|now|ongoing|today))",
     re.I,
 )
 _STATED = re.compile(r"(\d{1,2})\+?\s*(?:years|yrs)", re.I)
+_DEGREE = re.compile(
+    r"\b(b\.?s|b\.?sc|m\.?s|m\.?sc|bachelors?|masters?|ph\.?d|diploma|degree|university|college)\b", re.I
+)
+_EDUCATION_HEADING = re.compile(r"^\W*(?:education|academic|qualifications?)\b[^\d.]{0,40}$", re.I)
+_OTHER_HEADING = re.compile(
+    r"^\W*(?:(?:work|professional|relevant|employment|career)\s+)?"
+    r"(?:experience|history|employment|projects?|skills|certifications?|summary|profile|awards|volunteering)\b[^\d.]{0,20}$",
+    re.I,
+)
+
+
+def _month(match: re.Match[str], side: str) -> int | None:
+    if name := match.group(f"{side}_name"):
+        return _MONTHS.index(name.lower()) + 1
+    number = match.group(f"{side}_num")
+    return int(number) if number else None
 
 
 def estimate_years(text: str, today: date | None = None) -> float:
     """Years of experience from date ranges (merged, so overlaps are not double counted).
 
-    Falls back to an explicit "N years" statement if no ranges are found.
-    Education date ranges are excluded when the line mentions a degree.
+    Months are used when given. Falls back to an explicit "N years" statement if
+    no ranges are found. Ranges under an education heading, or on a line that
+    mentions a degree, are excluded, and dates in the future are not credited.
     """
     today = today or date.today()
+    now = today.year + today.month / 12
     spans: list[tuple[float, float]] = []
+    in_education = False
     for line in text.splitlines():
-        if re.search(r"\b(b\.?s|b\.?sc|m\.?s|m\.?sc|bachelor|master|ph\.?d|degree|university|college)\b", line, re.I):
+        if _EDUCATION_HEADING.match(line):
+            in_education = True
+            continue
+        if _OTHER_HEADING.match(line):
+            in_education = False
+        if in_education or _DEGREE.search(line):
             continue
         for m in _RANGE.finditer(line):
-            start = float(m.group(1))
-            end = float(today.year + 0.5) if m.group(3) else float(m.group(2))
-            if end >= start and end - start <= 40:
-                spans.append((start, max(end, start + 0.5)))
+            start_month, end_month = _month(m, "start"), _month(m, "end")
+            start = int(m.group("start")) + ((start_month - 1) / 12 if start_month else 0.0)
+            end = now if m.group("present") else int(m.group("end")) + (end_month / 12 if end_month else 0.0)
+            if start > now or end < start or end - start > 40:
+                continue
+            if not (start_month and (end_month or m.group("present"))):
+                end = max(end, start + 0.5)  # "2022 - 2022" still shows some experience
+            spans.append((start, min(end, now)))
     if spans:
         spans.sort()
         merged = [list(spans[0])]

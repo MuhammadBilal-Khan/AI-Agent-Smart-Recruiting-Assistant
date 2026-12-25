@@ -60,3 +60,27 @@ def test_unencrypted_payloads_are_limited_to_development(monkeypatch):
     monkeypatch.setenv("RECRUITRAG_ENV", "production")
     with pytest.raises(ValueError, match="development records"):
         unprotect_payload(encrypted)
+
+
+@pytest.mark.parametrize("text", [
+    "CURRICULUM VITAE\nJane Doe\nBuilt APIs. Jane led a team.",
+    "Jane Doe | jane@example.com\nPython Engineer",
+    "JANE DOE, PhD\nJane built APIs",
+    "Name: Jane Doe\nJane built APIs",
+    "jane@example.com\nSenior Engineer\nJane Doe",
+])
+def test_names_are_found_past_headings_and_contact_details(text):
+    out = redact(text, guess_name(text))
+    assert "jane" not in out.casefold() and "doe" not in out.casefold()
+    if "Engineer" in text:
+        assert "Engineer" in out
+
+
+def test_date_ranges_are_not_redacted_as_phone_numbers():
+    text = "Engineer 2019 - 2022\nDeveloper 03.2016 - 05.2018\nCall 0300 111 2233"
+    assert redact(text) == "Engineer 2019 - 2022\nDeveloper 03.2016 - 05.2018\nCall [phone]"
+    assert extract_contact(text)["phone"] == "0300 111 2233"
+
+
+def test_ms_abbreviation_is_kept_but_honorific_is_redacted():
+    assert redact("MS Computer Science, MS SQL. Ms. Khan") == "MS Computer Science, MS SQL. [they] Khan"

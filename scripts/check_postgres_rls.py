@@ -15,7 +15,8 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from alembic import command
@@ -31,9 +32,21 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from recruitrag.storage import (  # noqa: E402
     Application,
     AuditEvent,
+    AutomationRule,
+    BackgroundJob,
+    CandidateCommunication,
     CandidateRecord,
     CandidateDocument,
     DocumentSkill,
+    ExternalApplication,
+    IntegrationConnector,
+    IntegrationSyncRun,
+    Interview,
+    InterviewFeedback,
+    Offer,
+    PilotFeedback,
+    RateLimitCounter,
+    RecruitingTask,
     Requisition,
     RequisitionApproval,
     RunStore,
@@ -42,10 +55,64 @@ from recruitrag.storage import (  # noqa: E402
     TenantInvitation,
     TenantInvitationError,
     TenantMembership,
+    TenantMembershipConflict,
     UserIdentity,
     WorkflowDefinition,
 )
 from recruitrag.privacy import identity_key_hash, protect_payload, unprotect_payload  # noqa: E402
+from recruitrag.worker import process_one  # noqa: E402
+
+FEATURE_MODELS = (
+    AutomationRule, BackgroundJob, CandidateCommunication, ExternalApplication, IntegrationConnector,
+    IntegrationSyncRun, Interview, InterviewFeedback, Offer, PilotFeedback, RateLimitCounter,
+    RecruitingTask,
+)
+
+
+def _exercise_features(store: RunStore, *, user_id: str, subject: str, requisition_id: str,
+                       document_id: str) -> str:
+    """Drive every tenant feature through the restricted role; returns the candidate used."""
+    now = datetime.now(timezone.utc)
+    identity = {"name": "Feature Check", "email": "feature-check@example.invalid", "phone": None}
+    application = store.import_application(
+        "rls-ats", "external-1", requisition_id, protect_payload(identity), subject,
+        identity_key_hash(identity["email"]),
+    )
+    application_id, candidate_id = application["application_id"], application["candidate_id"]
+    assert store.publish_workflow(
+        "feature_check", [{"key": "new", "label": "New"}, {"key": "done", "label": "Done"}], subject, user_id,
+    )["version"] == 1
+    store.publish_automation_rule(
+        "feature_check", "application.stage_changed", {"to_stage": "screen"},
+        {"type": "create_task", "title": "Automated follow-up", "due_in_hours": 0}, subject, user_id,
+    )
+    store.transition_application(application_id, stage_key="screen", status="active", reason=None, actor_sub=subject)
+    while process_one(store):
+        pass
+    assert {job["status"] for job in store.list_jobs()} == {"completed"}, store.list_jobs()
+    assert [task["title"] for task in store.list_tasks(application_id)] == ["Automated follow-up"]
+
+    interview = store.schedule_interview(
+        application_id, "Interviewer", now + timedelta(days=1), now + timedelta(days=1, hours=1), ["Skill"], subject)
+    store.reschedule_interview(
+        interview["interview_id"], now + timedelta(days=2), now + timedelta(days=2, hours=1), subject)
+    store.record_interview_feedback(interview["interview_id"], {"Skill": 4}, "Private notes", subject)
+    task = store.create_task(application_id, "Call back", now + timedelta(days=1), subject)
+    store.finish_task(task["task_id"], "completed", subject)
+    offer = store.create_offer(application_id, protect_payload({"terms": "Terms"}), subject)
+    store.update_offer(offer["offer_id"], "approved", subject)
+    store.create_communication(application_id, "email", "Hello", protect_payload({"body": "Body"}), subject)
+    connector = store.create_connector("rls-ats", "ats", "account", subject)
+    assert store.run_connector_sync(connector["connector_id"], subject)["status"] == "completed"
+    feedback = store.add_pilot_feedback("bug", "normal", "Feedback", subject)
+    store.update_pilot_feedback(feedback["feedback_id"], "resolved", subject)
+    # Concurrent requests must share one count: exactly the limit gets through.
+    with ThreadPoolExecutor(8) as pool:
+        outcomes = list(pool.map(lambda _: store.consume_rate_limits([("check", 5)], 3600, now), range(16)))
+    assert outcomes.count(None) == 5, outcomes
+    assert store.review_document_extraction(
+        document_id, {"skills": ["python"], "years_experience": 1, "education": [], "experience": []}, subject)
+    return candidate_id
 
 
 def _required_url(variable: str):
@@ -154,6 +221,25 @@ def main() -> None:
         else:
             raise AssertionError("PostgreSQL allowed an invitation to be accepted twice.")
 
+        invitee_membership = next(
+            member for member in app_store.for_tenant(tenant_c).list_organization_members()
+            if member["role"] == "viewer"
+        )
+        assert app_store.for_tenant(tenant_c).update_organization_membership(
+            invitee_membership["membership_id"], role="recruiter", status=None, actor_sub=subject_c,
+        )["role"] == "recruiter"
+        admin_membership = next(
+            member for member in app_store.for_tenant(tenant_c).list_organization_members()
+            if member["role"] == "admin"
+        )
+        try:
+            app_store.for_tenant(tenant_c).update_organization_membership(
+                admin_membership["membership_id"], role="viewer", status=None, actor_sub=subject_c)
+        except TenantMembershipConflict:
+            pass
+        else:
+            raise AssertionError("The last administrator was demoted.")
+
         # Exercise normal app-role writes in both tenants.
         for tenant_id in (tenant_a, tenant_b):
             app_store.for_tenant(tenant_id).create_run(
@@ -164,7 +250,7 @@ def main() -> None:
                 blind=True,
                 external_ai=False,
                 candidate_count=1,
-                payload_encrypted="test-payload",
+                payload_encrypted=protect_payload({"identities": {}}),
                 retention_days=30,
             )
 
@@ -248,6 +334,7 @@ def main() -> None:
         # and tenant isolation through the restricted application role.
         os.environ["RECRUITRAG_ENV"] = "test"
         tenant_a_requisition = requisition_ids[tenant_a]
+        feature_candidates = {}
         for tenant_id, subject in ((tenant_a, subject_a), (tenant_b, subject_b)):
             scoped = app_store.for_tenant(tenant_id)
             published = scoped.publish_requisition(requisition_ids[tenant_id], subject)
@@ -274,6 +361,10 @@ def main() -> None:
                     DocumentSkill.document_id == document["document_id"],
                 )).all()
                 assert {skill.skill for skill in skills} == {"Python", "__literal_v1__"}
+            feature_candidates[tenant_id] = _exercise_features(
+                scoped, user_id=(member_a if tenant_id == tenant_a else member_b)["user_id"], subject=subject,
+                requisition_id=requisition_ids[tenant_id], document_id=document["document_id"],
+            )
 
         candidate_identity = {"name": "Synthetic Applicant", "email": "applicant@example.invalid", "phone": None}
         created_application = app_store.for_tenant(tenant_a).create_application(
@@ -329,7 +420,7 @@ def main() -> None:
 
         tenant_models = (
             TenantMembership, WorkflowDefinition, Requisition, CandidateRecord, Application,
-            CandidateDocument, DocumentSkill, RequisitionApproval,
+            CandidateDocument, DocumentSkill, RequisitionApproval, *FEATURE_MODELS,
         )
         for tenant_id in (tenant_a, tenant_b):
             scoped = app_store.for_tenant(tenant_id)
@@ -343,6 +434,33 @@ def main() -> None:
                     subject_a if tenant_id == tenant_a else subject_b
                 }
                 assert session.scalars(select(TenantInvitation)).all() == []
+
+        # Every table carrying a tenant key must have row-level security, so a
+        # future migration cannot add an unprotected one unnoticed.
+        with migration_store._sessions() as session:
+            unprotected = session.scalars(text(
+                "SELECT DISTINCT table_.relname FROM pg_class AS table_ "
+                "JOIN pg_namespace AS schema_ ON schema_.oid = table_.relnamespace "
+                "JOIN pg_attribute AS column_ ON column_.attrelid = table_.oid AND NOT column_.attisdropped "
+                "WHERE schema_.nspname = 'public' AND table_.relkind IN ('r', 'p') "
+                "AND column_.attname IN ('tenant_id', 'organization_id') "
+                "AND (NOT table_.relrowsecurity OR NOT EXISTS ("
+                "SELECT 1 FROM pg_policy WHERE polrelid = table_.oid))"
+            )).all()
+            assert unprotected == [], f"Tenant tables without row-level security: {unprotected}"
+
+        # Export and erasure run as the restricted role, and only within a tenant.
+        candidate_a, candidate_b = feature_candidates[tenant_a], feature_candidates[tenant_b]
+        scoped = app_store.for_tenant(tenant_a)
+        assert scoped.export_candidate_data(candidate_b, subject_a) is None
+        assert scoped.delete_candidate_data(candidate_b, subject_a) is False
+        exported = scoped.export_candidate_data(candidate_a, subject_a)
+        assert exported["interviews"][0]["feedback"]["notes"] == "Private notes"
+        assert scoped.delete_candidate_data(candidate_a, subject_a)
+        with scoped._sessions() as session:
+            for model in (Interview, InterviewFeedback, CandidateCommunication, Offer, RecruitingTask):
+                assert session.scalars(select(model)).all() == [], model.__name__
+        assert app_store.for_tenant(tenant_b).export_candidate_data(candidate_b, subject_b)["offers"]
 
         with app_store.for_tenant(tenant_c)._sessions() as session:
             scoped_invitations = session.scalars(select(TenantInvitation)).all()
@@ -389,6 +507,8 @@ def main() -> None:
             session.execute(delete(AuditEvent).where(AuditEvent.organization_id.in_(tenant_ids)))
             session.execute(delete(ScreeningRun).where(ScreeningRun.organization_id.in_(tenant_ids)))
             session.execute(delete(RequisitionApproval).where(RequisitionApproval.tenant_id.in_(tenant_ids)))
+            session.execute(delete(BackgroundJob).where(BackgroundJob.tenant_id.in_(tenant_ids)))
+            session.execute(delete(PilotFeedback).where(PilotFeedback.tenant_id.in_(tenant_ids)))
             session.execute(delete(TenantInvitation).where(TenantInvitation.tenant_id.in_(tenant_ids)))
             session.execute(delete(Tenant).where(Tenant.tenant_id.in_(tenant_ids)))
             session.execute(delete(UserIdentity).where(UserIdentity.subject.in_(subjects)))

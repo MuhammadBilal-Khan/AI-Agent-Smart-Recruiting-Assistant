@@ -38,13 +38,20 @@ def rows(result: ScreeningResult, include_contact: bool = False) -> list[dict]:
     return out
 
 
+def _csv_safe(value):
+    """Resume-derived text must not run as a formula when a spreadsheet opens the export."""
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def to_csv(result: ScreeningResult, path: str | Path, include_contact: bool = False) -> Path:
     data = rows(result, include_contact)
     p = Path(path)
     with p.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(data[0].keys()))
         w.writeheader()
-        w.writerows(data)
+        w.writerows({key: _csv_safe(value) for key, value in row.items()} for row in data)
     return p
 
 

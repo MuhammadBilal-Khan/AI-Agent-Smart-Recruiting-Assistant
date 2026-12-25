@@ -48,3 +48,24 @@ def test_uploaded_files_are_bounded_and_invalid_documents_are_reported():
         read_bytes("large.txt", b"x" * (MAX_UPLOAD_BYTES + 1))
     with pytest.raises(ValueError, match="valid DOCX"):
         read_bytes("broken.docx", b"not a zip archive")
+
+
+def test_docx_tables_and_headers_are_read_once(tmp_path):
+    import docx
+
+    d = docx.Document()
+    d.sections[0].header.paragraphs[0].text = "Jane Doe"
+    d.add_paragraph("Experience")
+    table = d.add_table(2, 2)
+    table.cell(0, 0).text, table.cell(0, 1).text = "2019 - 2022", "Python developer"
+    table.cell(1, 0).merge(table.cell(1, 1)).text = "Merged Kubernetes row"
+    p = tmp_path / "table.docx"
+    d.save(p)
+    assert read_file(p) == "Jane Doe\nExperience\n2019 - 2022 | Python developer\nMerged Kubernetes row"
+
+
+def test_text_encodings_and_damaged_pdf():
+    assert read_bytes("a.txt", "R\u00e9sum\u00e9".encode("utf-16")) == "R\u00e9sum\u00e9"
+    assert read_bytes("a.txt", "R\u00e9sum\u00e9".encode("cp1252")) == "R\u00e9sum\u00e9"
+    with pytest.raises(ValueError, match="readable PDF"):
+        read_bytes("a.pdf", b"%PDF-1.7 broken")
