@@ -69,15 +69,14 @@ def client_address(peer: str | None, forwarded_for: str, trusted: tuple[_Network
     if address is None:
         return None
     if is_trusted(address):
-        address = None
+        # Only an untrusted hop is an applicant; if all are proxies, the client is unknown.
         for value in reversed(forwarded_for.split(",")):
-            hop = _parse(value)
-            if hop is None:
+            address = _parse(value)
+            if address is None:
                 return None
-            address = hop
-            if not is_trusted(hop):
+            if not is_trusted(address):
                 break
-        if address is None:
+        else:
             return None
     if address.version == 6:
         # One subscriber normally controls a whole /64.

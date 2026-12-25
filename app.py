@@ -17,7 +17,7 @@ from recruitrag.models import Requirement
 from recruitrag.parsing import MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_BYTES, load_folder, read_bytes
 from recruitrag.pipeline import ScreeningResult, screen
 from recruitrag.privacy import protect_payload, unprotect_payload
-from recruitrag.report import rows, to_html
+from recruitrag.report import csv_safe, rows, to_html
 from recruitrag.storage import RunStore, store_from_environment
 
 DATA = Path(__file__).parent / "data"
@@ -329,7 +329,7 @@ with review_tab:
             use_container_width=True,
             column_config=config,
         )
-        csv_data = frame.to_csv(index=False).encode("utf-8")
+        csv_data = frame.apply(lambda column: column.map(csv_safe)).to_csv(index=False).encode("utf-8")
         html_data = to_html(result).encode("utf-8")
         downloads = st.columns(2)
         downloads[0].download_button("Download CSV", csv_data, "screening-review.csv", "text/csv")

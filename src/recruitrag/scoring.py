@@ -104,7 +104,8 @@ def score_candidate(
         if m.kind == "must" and m.score < 0.4
     ]
     if min_years and cand.years_experience < min_years:
-        gaps.append(f"Asks for {min_years:g}+ years; resume shows about {cand.years_experience:g}")
+        shown = f"resume shows about {cand.years_experience:g}" if cand.years_experience else "no dated experience was found"
+        gaps.append(f"Asks for {min_years:g}+ years; {shown}")
 
     total = round(float(total), 2)
     summary = (

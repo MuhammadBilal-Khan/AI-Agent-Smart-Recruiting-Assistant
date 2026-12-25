@@ -110,6 +110,22 @@ def _exercise_features(store: RunStore, *, user_id: str, subject: str, requisiti
     with ThreadPoolExecutor(8) as pool:
         outcomes = list(pool.map(lambda _: store.consume_rate_limits([("check", 5)], 3600, now), range(16)))
     assert outcomes.count(None) == 5, outcomes
+    draft = store.create_requisition(
+        requisition_id=uuid.uuid4().hex, actor_user_id=user_id, actor_sub=subject, title="Draft",
+        description="A draft used to check edits.", department=None, location=None)
+    assert store.update_requisition_details(
+        draft["requisition_id"], title="Edited", description="Edited", department="Eng", location="Remote",
+        employment_type="full_time", actor_sub=subject)["title"] == "Edited"
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id=run_id, actor_sub=subject, job_title="Chat", backend="tfidf", blind=True, external_ai=True,
+        candidate_count=1, payload_encrypted=protect_payload({"identities": {}, "redacted_documents": {"c": "x"}}),
+        retention_days=1)
+    assert store.save_conversation(run_id, subject, [{"role": "user"}], {"c"})
+    assert not store.save_conversation(run_id, subject, [], {"c", "erased"})
+    store.apply_stripe_event("evt_rls", "customer.subscription.created", {
+        "id": f"sub_{run_id}", "customer": f"cus_{run_id}", "status": "active"}, store.organization_id, 1_700_000_000)
+    assert store.billing_summary()["subscription"]["status"] == "active"
     assert store.review_document_extraction(
         document_id, {"skills": ["python"], "years_experience": 1, "education": [], "experience": []}, subject)
     return candidate_id

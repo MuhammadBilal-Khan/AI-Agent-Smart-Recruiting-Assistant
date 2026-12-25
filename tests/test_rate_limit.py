@@ -79,6 +79,7 @@ def test_window_resets_and_old_counters_are_removed(store):
     ("127.0.0.1", "2001:db8::1", "2001:db8::/64"),
     ("127.0.0.1", "", None),  # a proxy that hides the client is not limited itself
     ("127.0.0.1", "203.0.113.9, unknown", None),
+    ("127.0.0.1", "127.0.0.2", None),  # every hop is a proxy, so nobody shares its limit
 ])
 def test_client_address(monkeypatch, peer, forwarded, expected):
     monkeypatch.delenv("TRUSTED_PROXY_CIDRS", raising=False)

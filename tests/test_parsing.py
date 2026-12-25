@@ -69,3 +69,25 @@ def test_text_encodings_and_damaged_pdf():
     assert read_bytes("a.txt", "R\u00e9sum\u00e9".encode("cp1252")) == "R\u00e9sum\u00e9"
     with pytest.raises(ValueError, match="readable PDF"):
         read_bytes("a.pdf", b"%PDF-1.7 broken")
+
+
+def test_docx_text_boxes_controls_insertions_and_page_margins_are_read(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    d = docx.Document()
+    d.sections[0].different_first_page_header_footer = True
+    d.sections[0].first_page_header.paragraphs[0].text = "Jane Doe"
+    d.sections[0].footer.paragraphs[0].text = "jane@example.com"
+    body = d.element.body
+    for xml in (
+        f'<w:sdt {ns}><w:sdtContent><w:p><w:r><w:t>Control</w:t></w:r></w:p></w:sdtContent></w:sdt>',
+        f'<w:p {ns}><w:r><w:pict><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent></w:pict></w:r></w:p>',
+        f'<w:p {ns}><w:ins w:id="1" w:author="x"><w:r><w:t>Inserted</w:t></w:r></w:ins>'
+        f'<w:del w:id="2" w:author="x"><w:r><w:delText>Deleted</w:delText></w:r></w:del></w:p>',
+    ):
+        body.insert(len(body) - 1, parse_xml(xml))
+    p = tmp_path / "rich.docx"
+    d.save(p)
+    assert read_file(p).split() == ["Jane", "Doe", "Control", "Box", "Inserted", "jane@example.com"]

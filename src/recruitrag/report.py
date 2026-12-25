@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import re
 from pathlib import Path
 
 from .pipeline import ScreeningResult
@@ -38,11 +39,12 @@ def rows(result: ScreeningResult, include_contact: bool = False) -> list[dict]:
     return out
 
 
-def _csv_safe(value):
+_FORMULA = re.compile("^[\\s\u200b-\u200f\u2060\ufeff]*[=+@\uff1d\uff0b\uff0d\uff20-]")
+
+
+def csv_safe(value):
     """Resume-derived text must not run as a formula when a spreadsheet opens the export."""
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
-    return value
+    return "'" + value if isinstance(value, str) and _FORMULA.match(value) else value
 
 
 def to_csv(result: ScreeningResult, path: str | Path, include_contact: bool = False) -> Path:
@@ -51,7 +53,7 @@ def to_csv(result: ScreeningResult, path: str | Path, include_contact: bool = Fa
     with p.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(data[0].keys()))
         w.writeheader()
-        w.writerows({key: _csv_safe(value) for key, value in row.items()} for row in data)
+        w.writerows({key: csv_safe(value) for key, value in row.items()} for row in data)
     return p
 
 

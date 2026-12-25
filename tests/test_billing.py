@@ -109,3 +109,45 @@ def test_subscription_status_survives_out_of_order_checkout_event():
         assert store.billing_summary()["subscription"]["status"] == "pending"
     finally:
         store.engine.dispose()
+
+
+def test_late_stripe_events_do_not_undo_newer_ones():
+    store = RunStore("sqlite://", "default")
+    store.create_schema()
+    numbers = iter(range(100))
+
+    def subscription(kind, name, status, created):
+        store.apply_stripe_event(f"evt_{next(numbers)}", f"customer.subscription.{kind}",
+                                 {"id": name, "customer": "cus_1", "status": status}, "default", created)
+        return store.billing_summary()["subscription"]["status"]
+
+    def invoice(kind, status, created):
+        store.apply_stripe_event(f"evt_{next(numbers)}", f"invoice.{kind}", {"id": "in_1", "status": status},
+                                 "default", created)
+        return store.billing_summary()["invoices"][0]["status"]
+
+    try:
+        assert subscription("updated", "sub_1", "active", 100) == "active"
+        assert subscription("created", "sub_1", "incomplete", 100) == "active"
+        assert subscription("created", "sub_2", "active", 200) == "active"
+        assert subscription("deleted", "sub_1", "canceled", 300) == "active"
+        assert subscription("deleted", "sub_2", "canceled", 400) == "canceled"
+        assert subscription("updated", "sub_2", "active", 350) == "canceled"
+        assert subscription("created", "sub_3", "active", 500) == "active"
+        assert invoice("paid", "paid", 100) == "paid"
+        assert invoice("finalized", "open", 100) == "paid"
+    finally:
+        store.engine.dispose()
+
+
+def test_checkout_adopts_a_subscription_whose_events_are_slightly_older():
+    store = RunStore("sqlite://", "default")
+    store.create_schema()
+    try:
+        store.apply_stripe_event("evt_1", "checkout.session.completed",
+                                 {"customer": "cus_1", "subscription": "sub_1", "metadata": {}}, "default", 101)
+        store.apply_stripe_event("evt_2", "customer.subscription.created",
+                                 {"id": "sub_1", "customer": "cus_1", "status": "active"}, "default", 100)
+        assert store.billing_summary()["subscription"]["status"] == "active"
+    finally:
+        store.engine.dispose()

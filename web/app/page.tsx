@@ -584,9 +584,12 @@ export default function Workspace() {
             URL.revokeObjectURL(url);
           }, "Candidate data export downloaded.")}>Export candidate data</button>
           <button className="danger" disabled={busy} onClick={() => {
-            if (!window.confirm("Permanently delete this candidate's identity, documents, interviews, feedback, messages, offers, tasks and saved screening results? Active applications will be withdrawn. This cannot be undone.")) return;
+            if (!window.confirm("Permanently delete this candidate's identity, documents, interviews, feedback, messages, offers, tasks and saved screening results with the same email or phone? Active applications will be withdrawn. This cannot be undone.")) return;
             void action(async () => {
-              await api<void>(`/candidates/${candidateProfile.candidate_id}`, { method: "DELETE" });
+              const path = `/candidates/${candidateProfile.candidate_id}`;
+              const { name_only_runs: sameName } = await api<{ name_only_runs: number }>(`${path}/screening-matches`);
+              const choice = sameName && window.confirm(`${sameName} saved screening result(s) contain someone with the same name but different or missing contact details. OK deletes those resumes too. Cancel keeps them, and still deletes everything else.`) ? "erase" : "keep";
+              await api<void>(`${path}${sameName ? `?name_matches=${choice}` : ""}`, { method: "DELETE" });
               setCandidateProfile(null);
               setCandidates(await api<Candidate[]>("/candidates?limit=100"));
             }, "Candidate data deleted.");

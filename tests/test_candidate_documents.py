@@ -10,7 +10,7 @@ from recruitrag.api import create_app
 from recruitrag.privacy import protect_payload, unprotect_payload
 from recruitrag.storage import (
     CandidateCommunication, CandidateDocument, CandidateRecord, DocumentSkill, Interview, InterviewFeedback,
-    Offer, RecruitingTask, Requisition, RunStore, TenantMembership,
+    Offer, RecruitingTask, Requisition, RunStore, ScreeningRun, TenantMembership,
 )
 
 
@@ -238,5 +238,83 @@ def test_erasure_refuses_when_a_screening_run_cannot_be_checked():
             assert client.delete("/candidates/c1").status_code == 503
         with store._sessions() as session:
             assert session.get(CandidateRecord, "c1").deleted_at is None
+    finally:
+        store.engine.dispose()
+
+
+def _candidate_with_runs(store, *contacts):
+    with store._sessions.begin() as session:
+        session.add(CandidateRecord(
+            candidate_id="c1", tenant_id="local", created_at=datetime.now(timezone.utc),
+            identity_encrypted=protect_payload({"name": "Jane Doe", "email": "jane@x.com", "phone": "+44 20 7946 0958"})))
+    for number, contact in enumerate(contacts):
+        store.create_run(
+            run_id=f"r{number}", actor_sub="x", job_title="x", backend="tfidf", blind=True, external_ai=True,
+            candidate_count=2, retention_days=1, payload_encrypted=protect_payload({
+                "identities": {"a": contact, "b": {"name": "Bob Ray", "email": "bob@x.com"}},
+                "redacted_documents": {"a": "Jane's text", "b": "Bob's text"}, "conversation": [], "result": {}}))
+
+
+def _documents(store, run_id):
+    return set(unprotect_payload(store.get_run(run_id, "x")["payload_encrypted"])["redacted_documents"])
+
+
+def test_erasure_matches_tagged_emails_and_phones_and_asks_about_name_only_runs():
+    store = RunStore("sqlite://", "local")
+    store.create_schema()
+    try:
+        _candidate_with_runs(store, {"name": "Jane Doe", "email": "jane+cv@x.com"},
+                             {"name": "Jane A. Doe", "phone": "020 7946 0958"}, {"name": "Jane Doe"},
+                             {"name": "Someone Else", "email": "else@x.com"})
+        with TestClient(create_app(store)) as client:
+            exported = client.get("/candidates/c1/export").json()
+            assert [run["run_id"] for run in exported["screening_runs"]] == ["r0", "r1"]
+            assert [run["run_id"] for run in exported["possible_screening_runs"]] == ["r2"]
+            assert client.get("/candidates/c1/screening-matches").json() == {"matching_runs": 2, "name_only_runs": 1}
+            assert client.delete("/candidates/c1").status_code == 409
+            assert _documents(store, "r0") == {"a", "b"}  # nothing changed
+            assert client.delete("/candidates/c1?name_matches=erase").status_code == 204
+        assert [_documents(store, f"r{n}") for n in range(4)] == [{"b"}, {"b"}, {"b"}, {"a", "b"}]
+    finally:
+        store.engine.dispose()
+
+
+def test_erasure_can_keep_name_only_runs():
+    store = RunStore("sqlite://", "local")
+    store.create_schema()
+    try:
+        _candidate_with_runs(store, {"name": "Jane Doe"})
+        assert store.delete_candidate_data("c1", "x", erase_name_matches=False)
+        assert _documents(store, "r0") == {"a", "b"}
+    finally:
+        store.engine.dispose()
+
+
+def test_chat_in_progress_cannot_restore_an_erased_resume():
+    store = RunStore("sqlite://", "local")
+    store.create_schema()
+    try:
+        _candidate_with_runs(store, {"name": "Jane Doe", "email": "jane@x.com"})
+        before = _documents(store, "r0")
+        assert store.save_conversation("r0", "x", [{"role": "user", "content": "hi"}], before)
+        assert store.delete_candidate_data("c1", "x")
+        assert not store.save_conversation("r0", "x", [{"role": "user", "content": "Jane"}], before)
+        payload = unprotect_payload(store.get_run("r0", "x")["payload_encrypted"])
+        assert set(payload["redacted_documents"]) == {"b"} and payload["conversation"] == []
+    finally:
+        store.engine.dispose()
+
+
+def test_an_expired_unreadable_run_does_not_block_erasure():
+    store = RunStore("sqlite://", "local")
+    store.create_schema()
+    try:
+        _candidate_with_runs(store, {"name": "Bob"})
+        with store._sessions.begin() as session:
+            run = session.get(ScreeningRun, "r0")
+            run.payload_encrypted, run.expires_at = "dev:not-json", datetime(2020, 1, 1, tzinfo=timezone.utc)
+        assert store.delete_candidate_data("c1", "x")
+        with store._sessions() as session:
+            assert session.get(ScreeningRun, "r0") is None
     finally:
         store.engine.dispose()

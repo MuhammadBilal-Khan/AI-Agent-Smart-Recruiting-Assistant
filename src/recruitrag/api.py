@@ -33,11 +33,13 @@ from .rate_limit import WINDOW_SECONDS, client_address, limits_from_environment
 from .report import rows
 from .skills import TAXONOMY, indexed_skill_mentions
 from .storage import (
+    PossibleScreeningMatches,
     RequisitionConflict,
     RequisitionSelfApproval,
     RunStore,
     TenantInvitationError,
     TenantMembershipConflict,
+    UnreadableScreeningRun,
     store_from_environment,
 )
 
@@ -967,20 +969,47 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         try:
             exported = _tenant_store(request, principal).export_candidate_data(candidate_id, principal.subject)
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}, so nothing was exported.") from error
         except (RuntimeError, ValueError) as error:
             raise HTTPException(503, "Some candidate data could not be decrypted, so nothing was exported.") from error
         if exported is None:
             raise HTTPException(404, "Candidate not found.")
         return exported
 
+    @app.get("/candidates/{candidate_id}/screening-matches")
+    def candidate_screening_matches(
+        candidate_id: str,
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(require_tenant_admin),
+    ) -> dict[str, int]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            matches = _tenant_store(request, principal).candidate_screening_matches(candidate_id)
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}.") from error
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "Candidate data could not be decrypted.") from error
+        if matches is None:
+            raise HTTPException(404, "Candidate not found.")
+        return matches
+
     @app.delete("/candidates/{candidate_id}", status_code=204)
     def delete_candidate(
         candidate_id: str,
         request: Request,
+        name_matches: Literal["erase", "keep"] | None = None,
         principal: Principal = Depends(require_tenant_admin),
     ) -> Response:
         try:
-            deleted = _tenant_store(request, principal).delete_candidate_data(candidate_id, principal.subject)
+            deleted = _tenant_store(request, principal).delete_candidate_data(
+                candidate_id, principal.subject, None if name_matches is None else name_matches == "erase",
+            )
+        except PossibleScreeningMatches as error:
+            raise HTTPException(409, f"{error} Nothing was deleted.") from error
+        except UnreadableScreeningRun as error:
+            raise HTTPException(503, f"{error}, so nothing was deleted.") from error
         except (RuntimeError, ValueError) as error:
             raise HTTPException(503, "Some candidate data could not be decrypted, so nothing was deleted.") from error
         if not deleted:
@@ -1322,7 +1351,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         if not isinstance(event_id, str):
             raise HTTPException(400, "Stripe event ID is missing.")
         processed = request.app.state.store.for_tenant(tenant_id).apply_stripe_event(
-            event_id, event_type, event_object, tenant_id,
+            event_id, event_type, event_object, tenant_id, event.get("created"),
         )
         return {"received": True, "processed": processed}
 
@@ -1806,13 +1835,10 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             agent.history.extend(payload["conversation"])
         answer = agent.ask(req.question)
         if llm is not None:
-            payload["conversation"] = agent.history[1:]
-            if not tenant_store.update_payload(
-                req.session_id,
-                principal.subject,
-                protect_payload(payload),
+            if not tenant_store.save_conversation(
+                req.session_id, principal.subject, agent.history[1:], set(payload["redacted_documents"]),
             ):
-                raise HTTPException(404, "Screening run not found or expired.")
+                raise HTTPException(404, "Screening run was changed, deleted or has expired. Ask again.")
         return {"answer": answer}
 
     @app.get("/admin/audit")

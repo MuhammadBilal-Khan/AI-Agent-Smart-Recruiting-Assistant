@@ -183,3 +183,11 @@ def test_unreadable_resumes_database_errors_and_request_ids():
             assert client.get("/health", headers={"X-Request-ID": "trace-1"}).headers["X-Request-ID"] == "trace-1"
     finally:
         store.engine.dispose()
+
+
+def test_csv_safe_covers_hidden_and_full_width_formula_prefixes():
+    from recruitrag.report import csv_safe
+
+    for value in ("=1+1", " @x", "\ufeff=1", "\u200b-1", "\uff1d1+1"):
+        assert csv_safe(value) == "'" + value
+    assert csv_safe("Python") == "Python" and csv_safe(3) == 3
