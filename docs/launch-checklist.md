@@ -4,6 +4,10 @@ This checklist is an operational gate, not a production-readiness certification.
 
 ## Infrastructure
 
+- [ ] `bash rehearsal/run.sh` passes on the release being deployed.
+- [ ] `python -m recruitrag.preflight --test-email` reports nothing to fix on the live server.
+- [ ] An outside uptime monitor watches `https://<domain>/status`.
+
 - [ ] Managed PostgreSQL, private network, TLS, and secret-manager integration verified.
 - [ ] Migration, application, retention, and provisioning roles least-privileged.
 - [ ] Database backup schedule, retention, encryption, and restore drill completed.
@@ -17,6 +21,8 @@ This checklist is an operational gate, not a production-readiness certification.
 - [ ] Dependency and container vulnerability review completed.
 - [ ] Tenant-isolation tests pass for every API, worker, export, document, and webhook path.
 - [ ] Applicant consent, notice, retention, export, correction, and deletion workflows approved.
+- [ ] Candidate export and deletion behavior exercise passed; backup, retention, and vendor deletion propagation are reconciled.
+- [ ] Load balancer sets `X-Forwarded-For` and caps request size, `TRUSTED_PROXY_CIDRS` lists every proxy, and a `429` is confirmed separately from two client networks.
 - [ ] Production audit review and support-access policy approved.
 - [ ] AI quality, fairness, uncertainty, and human-review controls evaluated.
 

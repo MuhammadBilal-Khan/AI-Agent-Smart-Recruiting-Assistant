@@ -9,9 +9,14 @@ WORKDIR /app
 
 RUN groupadd --system recruitrag && useradd --system --gid recruitrag --home-dir /app recruitrag
 COPY pyproject.toml README.md alembic.ini ./
+# The product needs no test tools or Streamlit; the legacy service asks for "ui" too.
+ARG EXTRAS=openai,api,postgres
+# Dependencies are installed before the code, so a code change does not download them again.
+RUN mkdir -p src/recruitrag && touch src/recruitrag/__init__.py \
+  && pip install --no-cache-dir ".[$EXTRAS]" && rm -rf src build
 COPY migrations ./migrations
 COPY src ./src
-RUN pip install --no-cache-dir ".[all]"
+RUN pip install --no-cache-dir --no-deps --force-reinstall .
 
 COPY app.py ./
 COPY data ./data

@@ -30,14 +30,14 @@ export default async function PublicJobPage({ params }: JobPageProps) {
     );
   } catch (error) {
     console.error("Could not load public job details.", error);
-    return <main className="careers-page"><section className="card" role="alert">
+    return <main className="hq careers"><section role="alert">
       <h1>This job is temporarily unavailable</h1>
       <p>Please try again later.</p>
     </section></main>;
   }
   if (response.status === 404) notFound();
   if (!response.ok) {
-    return <main className="careers-page"><section className="card" role="alert">
+    return <main className="hq careers"><section role="alert">
       <h1>This job is temporarily unavailable</h1>
       <p>Please try again later.</p>
     </section></main>;
@@ -47,24 +47,24 @@ export default async function PublicJobPage({ params }: JobPageProps) {
     job = await response.json() as Job;
   } catch (error) {
     console.error("Public job details were invalid.", error);
-    return <main className="careers-page"><section className="card" role="alert">
+    return <main className="hq careers"><section role="alert">
       <h1>This job is temporarily unavailable</h1>
       <p>Please try again later.</p>
     </section></main>;
   }
 
-  return <main className="careers-page">
+  return <main className="hq careers">
     <Link href={`/careers/${encodeURIComponent(tenantId)}`} className="careers-back">← All open positions</Link>
     <div className="careers-detail-layout">
-      <article className="card careers-detail">
-        <div className="eyebrow">{job.organization_name}</div>
+      <article className="careers-detail">
+        <p className="sub">{job.organization_name}</p>
         <h1>{job.title}</h1>
         <p className="careers-meta">{[job.department, job.location, job.employment_type.replace(/_/g, " ")].filter(Boolean).join(" · ")}</p>
         <div className="careers-description">{job.description}</div>
       </article>
-      <section className="card careers-apply">
+      <section className="panel careers-apply">
         <h2>Apply for this role</h2>
-        <p>Your application is reviewed by the hiring organization.</p>
+        <p className="sub">Your name is hidden while your resume is assessed, and a person makes any decision not to go ahead.</p>
         <ApplicationForm tenantId={tenantId} jobSlug={job.slug} />
       </section>
     </div>

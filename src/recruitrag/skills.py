@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from datetime import date
 
+from .resume_text import DASH, DATE, DATE_RANGE, ROLE, SINCE, parse_date
+
 # canonical name -> aliases (case-insensitive, matched on word boundaries)
 TAXONOMY: dict[str, list[str]] = {
     # languages
@@ -101,6 +103,12 @@ def extract_mentions(text: str) -> list[str]:
     return [canon for canon, pat in _PATTERNS.items() if pat.search(text)]
 
 
+def remove_skills(text: str) -> str:
+    for pattern in _PATTERNS.values():
+        text = pattern.sub("", text)
+    return text
+
+
 def indexed_skill_mentions(text: str) -> list[str]:
     """Canonical names appearing literally in text, for phrase lookup."""
     folded = text.casefold()
@@ -117,31 +125,80 @@ def extract_skills(text: str) -> list[str]:
 
 # ---- years of experience -------------------------------------------------
 
-_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec"
-_RANGE = re.compile(
-    rf"(?:(?:{_MONTHS})[a-z]*\.?\s+)?((?:19|20)\d{{2}})\s*(?:-|–|—|to)\s*"
-    rf"(?:(?:(?:{_MONTHS})[a-z]*\.?\s+)?((?:19|20)\d{{2}})|(present|current|now|ongoing))",
+_STATED = re.compile(r"(\d{1,2})\+?\s*(?:years|yrs)", re.I)
+_DEGREE = re.compile(
+    r"\b(?:b\.?sc?|m\.?sc?|b\.?a|m\.?a|b\.?tech|m\.?tech|b\.?eng|m\.?eng|mba|bachelor(?:'?s)?|master(?:'?s)?|ph\.?\s?d|"
+    r"diploma|degree|university|college)\b", re.I
+)
+_EDUCATION_HEADING = re.compile(
+    r"^\W*(?:education(?:al)?(?:\s*(?:and|&|/)\s*\w+|\s+(?:background|history|qualifications?|details))?|"
+    r"academics?(?:\s+(?:background|history|qualifications?|details|record))?|(?:\w+\s+)?qualifications?)\W*$", re.I
+)
+_OTHER_HEADING = re.compile(
+    r"^\W*(?:(?:[\w/&]+\s+){0,3}(?:experience|employment|internships?|projects?|skills|certifications?|summary|"
+    r"awards|volunteering|publications)(?:\s+(?:history|record|summary|highlights|details))?|"
+    r"(?:work|career|job|professional)\s+(?:history|background|record)|work|career|profile|history|positions?(?:\s+held)?)\W*$",
     re.I,
 )
-_STATED = re.compile(r"(\d{1,2})\+?\s*(?:years|yrs)", re.I)
+_SPLIT_RANGE = re.compile(rf"({DATE}[^\S\n]*{DASH})[^\S\n]*\n\s*(?={DATE}|present|current|now)", re.I)
+
+
+def _is_education(lines: list[str], position: int) -> bool:
+    """Whether the dates on this line belong to a degree rather than a job."""
+    line = lines[position]
+    if ROLE.search(line):
+        return False
+    if _DEGREE.search(line):
+        return True
+    # The degree is often on one of the two lines above its dates, or just below.
+    for previous in reversed(lines[max(0, position - 2):position]):
+        if ROLE.search(previous) or DATE_RANGE.search(previous) or _OTHER_HEADING.match(previous):
+            return False
+        if _DEGREE.search(previous):
+            return True
+    if DATE_RANGE.sub("", line).strip(" ()|,") or position + 1 == len(lines):
+        return False
+    following = lines[position + 1]
+    return bool(_DEGREE.search(following)) and not (ROLE.search(following) or DATE_RANGE.search(following))
 
 
 def estimate_years(text: str, today: date | None = None) -> float:
     """Years of experience from date ranges (merged, so overlaps are not double counted).
 
-    Falls back to an explicit "N years" statement if no ranges are found.
-    Education date ranges are excluded when the line mentions a degree.
+    Months are used when given. Without any range, falls back to "since 2020" or
+    an explicit "N years" statement. Education is excluded, and dates in the
+    future are not credited. 0 means that no dated experience was found.
     """
     today = today or date.today()
+    now = today.year + today.month / 12
     spans: list[tuple[float, float]] = []
-    for line in text.splitlines():
-        if re.search(r"\b(b\.?s|b\.?sc|m\.?s|m\.?sc|bachelor|master|ph\.?d|degree|university|college)\b", line, re.I):
+    in_education = False
+    lines = [line for line in _SPLIT_RANGE.sub(r"\1 ", text).splitlines() if line.strip()]
+    for position, line in enumerate(lines):
+        if _EDUCATION_HEADING.match(line):
+            in_education = True
             continue
-        for m in _RANGE.finditer(line):
-            start = float(m.group(1))
-            end = float(today.year + 0.5) if m.group(3) else float(m.group(2))
-            if end >= start and end - start <= 40:
-                spans.append((start, max(end, start + 0.5)))
+        if _OTHER_HEADING.match(line):
+            in_education = False
+        matches = list(DATE_RANGE.finditer(line))
+        if not matches or (in_education and not ROLE.search(line)) or _is_education(lines, position):
+            continue
+        for m in matches:
+            start_year, start_month = parse_date(m.group("start"))
+            start = start_year + ((start_month - 1) / 12 if start_month else 0.0)
+            end_month = None
+            if m.group("present"):
+                end = now
+            elif m.group("short_end"):
+                end = float(start_year // 100 * 100 + int(m.group("short_end")))
+            else:
+                end_year, end_month = parse_date(m.group("end"))
+                end = end_year + (end_month / 12 if end_month else 0.0)
+            if start > now or end < start or end - start > 40:
+                continue
+            if not (start_month and (end_month or m.group("present"))):
+                end = max(end, start + 0.5)  # "2022 - 2022" still shows some experience
+            spans.append((start, min(end, now)))
     if spans:
         spans.sort()
         merged = [list(spans[0])]
@@ -151,5 +208,8 @@ def estimate_years(text: str, today: date | None = None) -> float:
             else:
                 merged.append([s, e])
         return round(sum(e - s for s, e in merged), 1)
-    stated = [int(x) for x in _STATED.findall(text)]
-    return float(max(stated)) if stated else 0.0
+    stated = [float(x) for x in _STATED.findall(text)]
+    for m in SINCE.finditer(text):
+        year, month = parse_date(m.group("start"))
+        stated.append(round(max(0.0, now - year - ((month - 1) / 12 if month else 0.0)), 1))
+    return max(stated, default=0.0)

@@ -1,0 +1,88 @@
+# Adds a stand-in sign-in service, mail server and off-site storage to the real
+# production stack, so the whole journey can be rehearsed without any accounts.
+# Started by rehearsal/run.sh. Never use it for a real deployment.
+x-ca: &ca
+  - certs:/certs:ro
+
+services:
+  certs:
+    image: recruitrag-app
+    user: root
+    entrypoint: ["python", "/rehearsal/make_certs.py"]
+    volumes: ["certs:/certs", "offsite:/offsite", "./rehearsal:/rehearsal:ro"]
+
+  # Plays WorkOS: a sign-up page that approves at once, tokens, and signing keys.
+  signin:
+    image: recruitrag-app
+    command: ["python", "/rehearsal/fake_workos.py"]
+    user: root
+    volumes: ["certs:/certs:ro", "./rehearsal:/rehearsal:ro"]
+    networks:
+      default: { aliases: [signin.internal] }
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  mail:
+    image: ${MAILPIT_IMAGE:-axllent/mailpit:v1.31.3}
+    environment:
+      MP_SMTP_TLS_CERT: /certs/mail.internal.pem
+      MP_SMTP_TLS_KEY: /certs/mail.internal.key
+      MP_SMTP_REQUIRE_STARTTLS: "true"
+      MP_SMTP_AUTH: "tester:rehearsal"
+    volumes: *ca
+    networks:
+      default: { aliases: [mail.internal] }
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  # No ports are opened on this computer; the stranger runs inside the network.
+  proxy:
+    ports: !reset []
+    networks:
+      default: { aliases: ["${RECRUITRAG_DOMAIN}"] }
+  workspace:
+    ports: !reset []
+    environment:
+      WORKOS_API_HOSTNAME: signin.internal
+      NODE_EXTRA_CA_CERTS: /certs/ca.pem
+    volumes: *ca
+    depends_on:
+      signin: { condition: service_started }
+  api:
+    ports: !reset []
+    environment:
+      SSL_CERT_FILE: /certs/ca.pem
+    volumes: *ca
+    depends_on:
+      certs: { condition: service_completed_successfully }
+  worker:
+    environment:
+      SSL_CERT_FILE: /certs/ca.pem
+    volumes: *ca
+    depends_on:
+      certs: { condition: service_completed_successfully }
+  backup:
+    volumes: ["offsite:/offsite"]
+    depends_on:
+      certs: { condition: service_completed_successfully }
+  restore:
+    volumes: ["offsite:/offsite"]
+
+  stranger:
+    image: recruitrag-stranger
+    build:
+      dockerfile_inline: |
+        FROM recruitrag-app
+        USER root
+        RUN pip install --no-cache-dir "httpx>=0.27"
+    profiles: ["stranger"]
+    user: root
+    entrypoint: ["python", "/rehearsal/stranger.py"]
+    environment:
+      SITE: https://${RECRUITRAG_DOMAIN}
+    volumes: ["certs:/certs:ro", "recruitrag-certificates:/caddy:ro", "./rehearsal:/rehearsal:ro", "memory:/memory"]
+
+volumes:
+  certs:
+  offsite:
+  memory:

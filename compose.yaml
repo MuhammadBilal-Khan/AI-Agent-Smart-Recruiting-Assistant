@@ -1,88 +1,221 @@
+# The complete production stack. See docs/go-live.md.
+#
+#   internet -> proxy (HTTPS) -> workspace -> api -> db
+#                                worker, retention, backup -> db
+
+x-app: &app
+  image: recruitrag-app
+  build: .
+  restart: unless-stopped
+  logging: &logging
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+x-links: &links
+  # One domain setting keeps every link, callback and origin check in agreement.
+  RECRUITRAG_ENV: production
+  RECRUITRAG_AUTH_MODE: oidc
+  RECRUITRAG_WEB_URL: https://${RECRUITRAG_DOMAIN:?Set RECRUITRAG_DOMAIN in .env}
+  DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+  OIDC_CLIENT_ID: ${WORKOS_CLIENT_ID:?Set WORKOS_CLIENT_ID in .env}
+  OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://api.workos.com/}
+  OIDC_JWKS_URL: ${OIDC_JWKS_URL:-https://api.workos.com/sso/jwks/${WORKOS_CLIENT_ID}}
+  BACKUP_MARKER_FILE: /state/last-success
+
 services:
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      RECRUITRAG_DOMAIN: ${RECRUITRAG_DOMAIN:?Set RECRUITRAG_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - recruitrag-certificates:/data
+    depends_on:
+      workspace:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
+  workspace:
+    image: recruitrag-workspace
+    build:
+      context: ./web
+      args:
+        RECRUITING_API_URL: http://api:8000
+        NEXT_PUBLIC_WORKOS_REDIRECT_URI: https://${RECRUITRAG_DOMAIN:?Set RECRUITRAG_DOMAIN in .env}/auth/callback
+    environment:
+      RECRUITING_API_URL: http://api:8000
+      RECRUITRAG_WEB_URL: https://${RECRUITRAG_DOMAIN:?Set RECRUITRAG_DOMAIN in .env}
+      NEXT_PUBLIC_WORKOS_REDIRECT_URI: https://${RECRUITRAG_DOMAIN:?Set RECRUITRAG_DOMAIN in .env}/auth/callback
+      WORKOS_CLIENT_ID: ${WORKOS_CLIENT_ID:?Set WORKOS_CLIENT_ID in .env}
+      WORKOS_COOKIE_PASSWORD: ${WORKOS_COOKIE_PASSWORD:?Set WORKOS_COOKIE_PASSWORD in .env}
+      WORKOS_API_KEY: ${WORKOS_API_KEY:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    <<: *app
+    env_file: .env
+    environment:
+      <<: *links
+      # Only this project's own front network (set at the end of this file) is trusted.
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.0/8,::1/128,172.30.250.0/24}
+    # The API writes its own request log without private links; uvicorn's would include them.
+    command: ["uvicorn", "recruitrag.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - recruitrag-backup-state:/state:ro
+    networks: [default, data]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 2s
+
+  worker:
+    <<: *app
+    env_file: .env
+    environment: *links
+    command: ["python", "-m", "recruitrag.worker"]
+    volumes:
+      - recruitrag-backup-state:/state:ro
+    networks: [default, data]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  retention:
+    <<: *app
+    environment:
+      RECRUITRAG_ENV: production
+      RETENTION_DATABASE_URL: postgresql+psycopg://recruitrag_retention:${POSTGRES_RETENTION_PASSWORD:?Set POSTGRES_RETENTION_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+      RETENTION_SWEEP_SECONDS: ${RETENTION_SWEEP_SECONDS:-3600}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_EMAIL: ${ALERT_EMAIL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    command: ["python", "-m", "recruitrag.retention"]
+    networks: [default, data]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  backup:
+    image: recruitrag-backup
+    build: ./docker/backup
+    environment: &backup
+      PGHOST: db
+      PGUSER: recruitrag
+      PGDATABASE: recruitrag
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}
+      BACKUP_PUBLIC_KEY: ${BACKUP_PUBLIC_KEY:?Set BACKUP_PUBLIC_KEY in .env}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      # Off-site copy to any S3-compatible storage, for example offsite:my-bucket/recruitrag
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-}
+      RCLONE_CONFIG_OFFSITE_TYPE: s3
+      RCLONE_CONFIG_OFFSITE_PROVIDER: ${BACKUP_S3_PROVIDER:-Other}
+      RCLONE_CONFIG_OFFSITE_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      RCLONE_CONFIG_OFFSITE_REGION: ${BACKUP_S3_REGION:-}
+      RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+      RCLONE_CONFIG_OFFSITE_NO_CHECK_BUCKET: "true"
+    volumes: &backup-volumes
+      - recruitrag-backups:/backups
+      - recruitrag-backup-state:/state
+    networks: [default, data]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *logging
+
+  # docker compose ... run --rm -v "<private key>:/key:ro" restore <backup file> /key
+  restore:
+    image: recruitrag-backup
+    build: ./docker/backup
+    profiles: ["restore"]
+    environment: *backup
+    volumes: *backup-volumes
+    entrypoint: ["restore"]
+    user: root  # so it can read a private key only its owner may open
+    networks: [default, data]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  migrate:
+    <<: *app
+    environment:
+      RECRUITRAG_ENV: production
+      MIGRATION_DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}@db:5432/recruitrag
+    command: ["alembic", "upgrade", "head"]
+    networks: [data]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   db:
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: recruitrag
       POSTGRES_USER: recruitrag
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}
+      # Used once, when the empty data volume is created, to add the restricted users.
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}
+      POSTGRES_RETENTION_PASSWORD: ${POSTGRES_RETENTION_PASSWORD:?Set POSTGRES_RETENTION_PASSWORD in .db-secrets.env}
+      POSTGRES_PROVISIONING_PASSWORD: ${POSTGRES_PROVISIONING_PASSWORD:?Set POSTGRES_PROVISIONING_PASSWORD in .db-secrets.env}
     volumes:
       - recruitrag-postgres:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recruitrag -d recruitrag"]
+      # Over TCP: the temporary server that creates the users answers only on its socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U recruitrag -d recruitrag"]
       interval: 5s
       timeout: 3s
       retries: 20
     restart: unless-stopped
-
-  migrate:
-    build: .
-    environment:
-      RECRUITRAG_ENV: production
-      MIGRATION_DATABASE_URL: postgresql+psycopg://recruitrag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .db-secrets.env}@db:5432/recruitrag
-    command: ["alembic", "upgrade", "head"]
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: "no"
-
-  api:
-    build: .
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
-    command: ["uvicorn", "recruitrag.api:app", "--host", "0.0.0.0", "--port", "8000"]
-    ports:
-      - "127.0.0.1:8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
-
-  retention:
-    build: .
-    environment:
-      RECRUITRAG_ENV: production
-      RETENTION_DATABASE_URL: postgresql+psycopg://recruitrag_retention:${POSTGRES_RETENTION_PASSWORD:?Set POSTGRES_RETENTION_PASSWORD in .db-secrets.env}@db:5432/recruitrag
-      RETENTION_SWEEP_SECONDS: ${RETENTION_SWEEP_SECONDS:-3600}
-    command: ["python", "-m", "recruitrag.retention"]
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    restart: unless-stopped
-
-  worker:
-    build: .
-    profiles: ["worker"]
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
-    command: ["python", "-m", "recruitrag.worker"]
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    restart: unless-stopped
+    logging: *logging
 
   admin:
-    build: .
+    <<: *app
     profiles: ["admin"]
     env_file: .env
     environment:
       PROVISIONING_DATABASE_URL: postgresql+psycopg://recruitrag_provisioner:${POSTGRES_PROVISIONING_PASSWORD:?Set POSTGRES_PROVISIONING_PASSWORD in .db-secrets.env}@db:5432/recruitrag
     entrypoint: ["recruitrag-admin"]
+    networks: [data]
+    restart: "no"
     depends_on:
       migrate:
         condition: service_completed_successfully
 
+  # The original single-organization Streamlit prototype. Not part of the product.
   web:
-    build: .
+    <<: *app
+    image: recruitrag-legacy
+    build: { context: ., args: { EXTRAS: "openai,api,postgres,ui" } }
+    profiles: ["legacy"]
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://recruitrag_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .db-secrets.env}@db:5432/recruitrag
@@ -91,32 +224,22 @@ services:
       - "127.0.0.1:8501:8501"
     volumes:
       - ./.streamlit/secrets.toml:/app/.streamlit/secrets.toml:ro
+    networks: [default, data]
     depends_on:
       api:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
 
-  workspace:
-    build:
-      context: ./web
-      args:
-        RECRUITING_API_URL: http://api:8000
-        NEXT_PUBLIC_WORKOS_REDIRECT_URI: ${NEXT_PUBLIC_WORKOS_REDIRECT_URI:?Set NEXT_PUBLIC_WORKOS_REDIRECT_URI in .env}
-    profiles: ["workspace"]
-    env_file: .env
-    environment:
-      RECRUITING_API_URL: http://api:8000
-    ports:
-      - "127.0.0.1:3000:3000"
-    depends_on:
-      api:
-        condition: service_healthy
-    restart: unless-stopped
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+  # The database has no route to or from the internet.
+  data:
+    internal: true
 
 volumes:
   recruitrag-postgres:
+  recruitrag-certificates:
+  recruitrag-backups:
+  recruitrag-backup-state:

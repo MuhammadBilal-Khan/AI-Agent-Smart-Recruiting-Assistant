@@ -20,5 +20,7 @@ export function recruitingApiUrl(path: string): URL {
 
 export function requireSameOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
-  return origin !== null && origin === request.nextUrl.origin;
+  // Behind the HTTPS proxy, Next.js sees its own internal address instead of the public one.
+  const publicUrl = process.env.RECRUITRAG_WEB_URL;
+  return origin !== null && origin === (publicUrl ? new URL(publicUrl).origin : request.nextUrl.origin);
 }
