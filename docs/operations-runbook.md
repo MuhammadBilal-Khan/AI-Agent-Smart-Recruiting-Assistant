@@ -4,8 +4,10 @@
 
 - `/health` verifies database connectivity.
 - `/ready` is the deployment readiness endpoint.
-- The API returns `X-Request-ID` and logs request method, path, status, and duration.
-- The Compose API and workspace containers include Docker health checks.
+- `/status` is public and meant for an uptime monitor. It answers 503 and names `database`, `worker` (work more than 15 minutes late) or `backup` (none in the last interval plus two hours).
+- The API returns `X-Request-ID` and logs request method, route, status, and duration. Routes are logged without private link tokens.
+- `ALERT_EMAIL` and `ALERT_WEBHOOK_URL` receive unexpected errors, jobs that gave up, and the problems above, at most once an hour each. Alerts carry the error type and code line, never applicant data.
+- An alert cannot be sent from a server that is off. Only an outside uptime monitor catches that.
 
 An orchestrator should route traffic only after `/ready` succeeds. `/health` may remain available for process diagnostics when a database is temporarily unavailable.
 
@@ -37,7 +39,17 @@ An orchestrator should route traffic only after `/ready` succeeds. `/health` may
 
 ## Recovery
 
+Restoring from a backup, for example after losing the server:
+
+1. Set up the server as in [go-live.md](go-live.md), but put your saved `.env` and `.db-secrets.env` back instead of generating new ones.
+2. Start only the empty database: `docker compose --env-file .env --env-file .db-secrets.env up -d --wait db`
+3. Copy the backup private key to the server, then restore. The file is fetched from off-site storage if it is not on this server.
+   `docker compose --env-file .env --env-file .db-secrets.env run --rm -v ./backup-private-key.txt:/key:ro restore <file name> /key`
+4. Start everything with `up -d --wait`, run the settings check, and delete the private key from the server.
+5. Erase again anyone who was erased after the backup was taken. A restore brings them back.
+
 - Restore PostgreSQL before restarting API workers.
+- The restore command refuses a database that already holds data, so it cannot overwrite a live one.
 - Restore the same `DATA_ENCRYPTION_KEY` used by the encrypted records.
 - Never restore a database volume while application and migration services are writing.
 - After restoration, run migrations, RLS checks, `/ready`, and a synthetic tenant workflow.

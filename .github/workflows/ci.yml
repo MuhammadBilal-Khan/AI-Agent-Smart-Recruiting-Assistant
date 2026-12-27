@@ -59,3 +59,11 @@ jobs:
       - name: Stop disposable PostgreSQL
         if: always()
         run: docker compose --env-file .db-secrets.env -f compose.rls-test.yaml down --remove-orphans
+
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Go live, hire someone, lose the database, restore it
+        run: bash rehearsal/run.sh

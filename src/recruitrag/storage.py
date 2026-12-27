@@ -20,6 +20,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from .privacy import comparable_email, protect_payload, same_person_name, unprotect_payload
 
 
+MAX_ATTEMPTS = 5
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -334,6 +337,9 @@ class Interview(Base):
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    interviewer_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    meeting_link: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    scorecard_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
 
 
 class InterviewFeedback(Base):
@@ -345,6 +351,7 @@ class InterviewFeedback(Base):
     notes: Mapped[str] = mapped_column(Text)
     recorded_by: Mapped[str] = mapped_column(String(255))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recommendation: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
 
 class CandidateCommunication(Base):
@@ -364,6 +371,9 @@ class CandidateCommunication(Base):
     created_by: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Empty for the candidate; set when the message goes to someone else, such as the interviewer.
+    recipient_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    interview_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
 
 class RecruitingTask(Base):
@@ -397,6 +407,8 @@ class Offer(Base):
     created_by: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class BackgroundJob(Base):
@@ -514,6 +526,68 @@ class RateLimitCounter(Base):
     bucket: Mapped[str] = mapped_column(String(100), primary_key=True)
     window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     count: Mapped[int] = mapped_column(Integer)
+
+
+class AutopilotSettings(Base):
+    """When one requisition may move candidates forward, and when its interviewer is free."""
+
+    __tablename__ = "autopilot_settings"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "requisition_id"], ["requisitions.tenant_id", "requisitions.requisition_id"],
+        ondelete="CASCADE", name="fk_autopilot_tenant_requisition",
+    ),)
+    requisition_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    advance_score: Mapped[int] = mapped_column(Integer)
+    decline_score: Mapped[int] = mapped_column(Integer)
+    interviewer: Mapped[str] = mapped_column(String(200))
+    timezone: Mapped[str] = mapped_column(String(64))
+    weekdays: Mapped[list[int]] = mapped_column(JSON)
+    start_hour: Mapped[int] = mapped_column(Integer)
+    end_hour: Mapped[int] = mapped_column(Integer)
+    duration_minutes: Mapped[int] = mapped_column(Integer)
+    interviewer_email: Mapped[str] = mapped_column(String(320), default="", server_default="")
+    meeting_link: Mapped[str] = mapped_column(String(500), default="", server_default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ApplicationAssessment(Base):
+    """The scored evidence for one application, and what was done with it."""
+
+    __tablename__ = "application_assessments"
+    __table_args__ = (ForeignKeyConstraint(
+        ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+        ondelete="CASCADE", name="fk_assessment_tenant_application",
+    ),)
+    application_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    recommendation: Mapped[str] = mapped_column(String(20))
+    outcome: Mapped[str] = mapped_column(String(20))
+    details_encrypted: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class BookingLink(Base):
+    """A candidate's private link for choosing an interview time; only its hash is stored."""
+
+    __tablename__ = "booking_links"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "application_id", name="uq_booking_tenant_application"),
+        ForeignKeyConstraint(
+            ["tenant_id", "application_id"], ["applications.tenant_id", "applications.application_id"],
+            ondelete="CASCADE", name="fk_booking_tenant_application",
+        ),
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36))
+    application_id: Mapped[str] = mapped_column(String(36))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    interview_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class PilotFeedback(Base):
@@ -1544,6 +1618,11 @@ class RunStore:
             result = {**self._application_dict(application), "duplicate": False}
             if document_id is not None:
                 result["document_id"] = document_id
+                session.add(BackgroundJob(
+                    job_id=uuid.uuid4().hex, tenant_id=self.organization_id, dedup_key=f"assess:{application_id}",
+                    kind="assess_application", status="queued", available_at=now, attempts=0, created_at=now,
+                    payload={"application_id": application_id},
+                ))
             return result
 
     def list_applications(self, requisition_id: str, actor_sub: str) -> list[dict[str, Any]] | None:
@@ -1699,6 +1778,10 @@ class RunStore:
             )).all()
 
             identity = unprotect_payload(candidate.identity_encrypted)
+            assessments = session.scalars(select(ApplicationAssessment).where(
+                ApplicationAssessment.tenant_id == self.organization_id,
+                ApplicationAssessment.application_id.in_(application_ids),
+            )).all()
             certain_runs, possible_runs = self._matching_screening_runs(session, identity)
             screening_runs = [
                 {
@@ -1769,6 +1852,11 @@ class RunStore:
                         "application_id": reference.application_id,
                     }
                     for reference in external_references
+                ],
+                "assessments": [
+                    {"application_id": row.application_id, "score": row.score, "recommendation": row.recommendation,
+                     "outcome": row.outcome, "details": unprotect_payload(row.details_encrypted)}
+                    for row in assessments
                 ],
                 "screening_runs": screening_runs,
                 # Same name, other contact details: listed for review, since it may be someone else.
@@ -1922,6 +2010,8 @@ class RunStore:
                 ("communications", CandidateCommunication, CandidateCommunication.application_id.in_(application_ids)),
                 ("offers", Offer, Offer.application_id.in_(application_ids)),
                 ("tasks", RecruitingTask, RecruitingTask.application_id.in_(application_ids)),
+                ("assessments", ApplicationAssessment, ApplicationAssessment.application_id.in_(application_ids)),
+                ("booking_links", BookingLink, BookingLink.application_id.in_(application_ids)),
                 ("document_skills", DocumentSkill, DocumentSkill.document_id.in_(document_ids)),
                 ("documents", CandidateDocument, CandidateDocument.candidate_id == candidate_id),
             ):
@@ -2019,7 +2109,9 @@ class RunStore:
                             )
                     stage = next((item for item in workflow.definition["stages"]
                                   if item["key"] == stage_key), None)
-                    if stage and status != "active":
+                    # A workflow with no stage for this outcome is closed wherever the application is.
+                    has_outcome = any(item.get("outcome", "active") == status for item in workflow.definition["stages"])
+                    if stage and status != "active" and (has_outcome or stage.get("outcome", "active") != "active"):
                         outcome = stage.get("outcome", "active")
                         if outcome == "active" or outcome != status:
                             raise RequisitionConflict(
@@ -2344,10 +2436,10 @@ class RunStore:
             return self._interview_dict(row)
 
     def record_interview_feedback(self, interview_id: str, ratings: dict[str, int], notes: str,
-                                  actor_sub: str) -> dict[str, Any] | None:
+                                  actor_sub: str, recommendation: str | None = None) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
             row = session.scalar(select(Interview).where(Interview.tenant_id == self.organization_id,
-                                                         Interview.interview_id == interview_id))
+                                                         Interview.interview_id == interview_id).with_for_update())
             if row is None:
                 return None
             if row.status != "scheduled":
@@ -2356,10 +2448,12 @@ class RunStore:
                 raise RequisitionConflict("Ratings must cover the interview's planned criteria.")
             feedback = InterviewFeedback(interview_id=interview_id, tenant_id=self.organization_id,
                                          ratings=ratings, notes=notes, recorded_by=actor_sub,
+                                         recommendation=recommendation,
                                          recorded_at=datetime.now(timezone.utc))
             session.add(feedback)
             row.status = "completed"
-            self._add_event(session, actor_sub, "interview.feedback_recorded", None, {"interview_id": interview_id})
+            self._add_event(session, actor_sub, "interview.feedback_recorded", None, {
+                "interview_id": interview_id, "application_id": row.application_id})
             return {"interview_id": interview_id, "ratings": ratings, "notes": notes,
                     "recorded_at": feedback.recorded_at.isoformat()}
 
@@ -2371,6 +2465,7 @@ class RunStore:
             if row is None:
                 return None
             return {"interview_id": row.interview_id, "ratings": row.ratings, "notes": row.notes,
+                    "recommendation": row.recommendation,
                     "recorded_by": row.recorded_by, "recorded_at": row.recorded_at.isoformat()}
 
     @staticmethod
@@ -2396,6 +2491,32 @@ class RunStore:
             dedup_key=f"task-reminder:{task.task_id}", kind="mark_due_tasks", status="queued",
             available_at=task.due_at, attempts=0, created_at=datetime.now(timezone.utc)))
 
+    def tenants_with_work(self) -> list[str]:
+        """Every active organization with a job due, so new customers need no worker setup."""
+        with self._sessions() as session:
+            if self.engine.dialect.name == "postgresql":
+                return list(session.scalars(text("SELECT * FROM public.tenants_with_due_jobs()")))
+            now = datetime.now(timezone.utc)
+            return list(session.scalars(select(BackgroundJob.tenant_id).distinct().join(
+                Tenant, Tenant.tenant_id == BackgroundJob.tenant_id).where(
+                Tenant.status == "active",
+                ((BackgroundJob.status == "queued") & (BackgroundJob.available_at <= now))
+                | ((BackgroundJob.status == "running") & (BackgroundJob.lease_until <= now)))))
+
+    def oldest_due_job_seconds(self) -> float:
+        """How long the most overdue job has waited, for health checks. Zero when nothing is late."""
+        with self._sessions() as session:
+            if self.engine.dialect.name == "postgresql":
+                return float(session.scalar(text("SELECT public.oldest_due_job_seconds()")))
+            now = datetime.now(timezone.utc)
+            rows = session.execute(select(BackgroundJob.status, BackgroundJob.available_at, BackgroundJob.lease_until).join(
+                Tenant, Tenant.tenant_id == BackgroundJob.tenant_id).where(
+                Tenant.status == "active",
+                ((BackgroundJob.status == "queued") & (BackgroundJob.available_at <= now))
+                | ((BackgroundJob.status == "running") & (BackgroundJob.lease_until <= now)))).all()
+            due = [(available if status == "queued" else lease).replace(tzinfo=timezone.utc) for status, available, lease in rows]
+            return max(((now - value).total_seconds() for value in due), default=0.0)
+
     def claim_job(self) -> dict[str, Any] | None:
         now = datetime.now(timezone.utc)
         with self._sessions.begin() as session:
@@ -2405,7 +2526,7 @@ class RunStore:
             row = session.scalar(statement.order_by(BackgroundJob.available_at).with_for_update(skip_locked=True).limit(1))
             if row is None:
                 return None
-            if row.attempts >= 5:
+            if row.attempts >= MAX_ATTEMPTS:
                 row.status, row.lease_until = "failed", None
                 return None
             row.status, row.lease_until = "running", now + timedelta(minutes=5)
@@ -2428,7 +2549,7 @@ class RunStore:
             if success:
                 row.status = "completed"
                 row.last_error = None
-            elif row.attempts >= 5:
+            elif row.attempts >= MAX_ATTEMPTS:
                 row.status = "failed"
                 row.last_error = (error or "Job failed after maximum attempts.")[:4000]
             else:
@@ -3093,14 +3214,16 @@ class RunStore:
 
     def update_offer(self, offer_id: str, status: str, actor_sub: str) -> dict[str, Any] | None:
         with self._sessions.begin() as session:
-            row = session.scalar(select(Offer).where(Offer.tenant_id == self.organization_id, Offer.offer_id == offer_id))
+            row = session.scalar(select(Offer).where(
+                Offer.tenant_id == self.organization_id, Offer.offer_id == offer_id).with_for_update())
             if row is None:
                 return None
             allowed = {"draft": {"approved", "withdrawn"}, "approved": {"accepted", "declined", "withdrawn"}}
             if status not in allowed.get(row.status, set()):
                 raise RequisitionConflict("This offer transition is not available.")
             row.status, row.updated_at = status, datetime.now(timezone.utc)
-            self._add_event(session, actor_sub, f"offer.{status}", None, {"offer_id": offer_id})
+            self._add_event(session, actor_sub, f"offer.{status}", None, {
+                "offer_id": offer_id, "application_id": row.application_id})
             if status == "accepted":
                 task = RecruitingTask(task_id=uuid.uuid4().hex, tenant_id=self.organization_id,
                     application_id=row.application_id, title="Prepare onboarding handoff", due_at=row.updated_at,
@@ -3259,7 +3382,12 @@ class RunStore:
                 return None
             if approval.status != "pending" or requisition.status != "pending_approval":
                 raise RequisitionConflict("This approval request is no longer pending.")
-            if approver_user_id in {approval.requested_by, requisition.created_by}:
+            own_request = approver_user_id in {approval.requested_by, requisition.created_by}
+            # A second person must approve, unless the organization has nobody else who could.
+            if own_request and session.scalar(select(func.count()).select_from(TenantMembership).where(
+                TenantMembership.tenant_id == self.organization_id, TenantMembership.role == "admin",
+                TenantMembership.status == "active", TenantMembership.user_id != approver_user_id,
+            )):
                 raise RequisitionSelfApproval("The requester or requisition creator cannot approve it.")
 
             approval.status = decision
@@ -3273,7 +3401,7 @@ class RunStore:
                 actor_sub,
                 f"requisition.{decision}",
                 None,
-                {"requisition_id": requisition_id, "approval_id": approval_id},
+                {"requisition_id": requisition_id, "approval_id": approval_id, "sole_administrator": own_request},
             )
             return {
                 "approval": self._approval_dict(approval),

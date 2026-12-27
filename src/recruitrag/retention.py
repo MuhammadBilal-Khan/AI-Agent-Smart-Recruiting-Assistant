@@ -6,6 +6,9 @@ import logging
 import os
 import time
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from . import alerts
 from .storage import store_from_environment
 
 
@@ -16,7 +19,12 @@ def main() -> None:
         raise ValueError("RETENTION_SWEEP_SECONDS must be between 60 and 86400.")
     store = store_from_environment("RETENTION_DATABASE_URL")
     while True:
-        removed = store.purge_expired(all_tenants=True)
+        try:
+            removed = store.purge_expired(all_tenants=True)
+        except SQLAlchemyError as error:
+            logging.error("Expired records could not be deleted: %s", type(error).__name__)
+            alerts.alert("retention", "expired records could not be deleted")
+            removed = 0
         if removed:
             logging.info("Removed %s expired screening runs.", removed)
         time.sleep(interval)

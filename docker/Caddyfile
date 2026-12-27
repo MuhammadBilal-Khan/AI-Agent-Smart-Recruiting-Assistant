@@ -1,0 +1,31 @@
+# Public entrance. Caddy obtains and renews the HTTPS certificate by itself.
+{$RECRUITRAG_DOMAIN} {
+	encode zstd gzip
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
+	# Only these two API paths are public. Everything else goes through the workspace.
+	handle /status {
+		reverse_proxy api:8000
+	}
+	handle /billing/stripe/webhook {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy api:8000
+	}
+	handle {
+		# The largest allowed upload is 50 MB, plus form fields.
+		request_body {
+			max_size 60MB
+		}
+		reverse_proxy workspace:3000
+	}
+}

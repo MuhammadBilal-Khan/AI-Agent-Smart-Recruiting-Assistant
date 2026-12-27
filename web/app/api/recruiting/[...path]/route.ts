@@ -1,6 +1,6 @@
-import { withAuth } from "@workos-inc/authkit-nextjs";
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
+import { workspaceAccessToken } from "../../../../lib/access-token";
 import { recruitingApiUrl, requireSameOrigin, tenantCookieName } from "../../../../lib/server-api";
 
 export const dynamic = "force-dynamic";
@@ -13,7 +13,7 @@ async function proxyRecruitingRequest(request: NextRequest, path: string[]) {
     return NextResponse.json({ detail: "Invalid API path." }, { status: 400 });
   }
 
-  const { accessToken } = await withAuth();
+  const accessToken = await workspaceAccessToken();
   if (!accessToken) {
     return NextResponse.json({ detail: "Sign in to continue." }, { status: 401 });
   }
@@ -78,5 +78,6 @@ async function handle(request: NextRequest, context: RouteContext) {
 export const GET = handle;
 export const HEAD = handle;
 export const POST = handle;
+export const PUT = handle;
 export const PATCH = handle;
 export const DELETE = handle;

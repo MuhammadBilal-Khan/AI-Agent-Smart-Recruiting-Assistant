@@ -26,7 +26,7 @@ export default async function CareersPage({ params }: CareersPageProps) {
       { cache: "no-store" },
     );
     if (!response.ok) {
-      return <main className="careers-page"><section className="card" role="alert">
+      return <main className="hq careers"><section role="alert">
         <h1>Careers are temporarily unavailable</h1>
         <p>Please try again later.</p>
       </section></main>;
@@ -34,29 +34,28 @@ export default async function CareersPage({ params }: CareersPageProps) {
     jobs = await response.json() as Job[];
   } catch (error) {
     console.error("Could not load public job listings.", error);
-    return <main className="careers-page"><section className="card" role="alert">
+    return <main className="hq careers"><section role="alert">
       <h1>Careers are temporarily unavailable</h1>
       <p>Please try again later.</p>
     </section></main>;
   }
 
   const organizationName = jobs[0]?.organization_name ?? "Careers";
-  return <main className="careers-page">
+  return <main className="hq careers">
     <header className="careers-heading">
-      <div className="eyebrow">CAREERS</div>
-      <h1>Join {organizationName}</h1>
-      <p>Explore current opportunities and apply directly.</p>
+      <h1>{jobs.length ? `Work at ${organizationName}` : "Careers"}</h1>
+      <p>{jobs.length ? `${jobs.length} open ${jobs.length === 1 ? "role" : "roles"}. Apply in a couple of minutes.` : "New roles are posted here."}</p>
     </header>
-    {jobs.length === 0 ? <section className="card" role="status">
+    {jobs.length === 0 ? <section role="status">
       <h2>No open positions right now</h2>
       <p>Please check back later.</p>
     </section> : <section className="careers-list" aria-label="Open positions">
-      {jobs.map(job => <article className="card careers-job" key={job.slug}>
+      {jobs.map(job => <article className="careers-job" key={job.slug}>
         <div>
           <h2><Link href={`/careers/${encodeURIComponent(tenantId)}/${encodeURIComponent(job.slug)}`}>{job.title}</Link></h2>
           <p>{[job.department, job.location, job.employment_type.replace(/_/g, " ")].filter(Boolean).join(" · ")}</p>
         </div>
-        <Link className="secondary careers-link" href={`/careers/${encodeURIComponent(tenantId)}/${encodeURIComponent(job.slug)}`}>View role</Link>
+        <Link className="btn" href={`/careers/${encodeURIComponent(tenantId)}/${encodeURIComponent(job.slug)}`}>View role</Link>
       </article>)}
     </section>}
   </main>;

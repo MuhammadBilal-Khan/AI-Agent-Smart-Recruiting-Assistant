@@ -4,6 +4,10 @@ This checklist is an operational gate, not a production-readiness certification.
 
 ## Infrastructure
 
+- [ ] `bash rehearsal/run.sh` passes on the release being deployed.
+- [ ] `python -m recruitrag.preflight --test-email` reports nothing to fix on the live server.
+- [ ] An outside uptime monitor watches `https://<domain>/status`.
+
 - [ ] Managed PostgreSQL, private network, TLS, and secret-manager integration verified.
 - [ ] Migration, application, retention, and provisioning roles least-privileged.
 - [ ] Database backup schedule, retention, encryption, and restore drill completed.

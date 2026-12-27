@@ -64,13 +64,7 @@ def test_api(jd_text, resumes, monkeypatch):
     assert submitted.status_code == 200 and submitted.json()["status"] == "pending"
     approval_id = submitted.json()["approval_id"]
     assert client.get(f"/requisitions/{requisition['requisition_id']}/approvals").json()[0]["approval_id"] == approval_id
-    self_approval = client.post(
-        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
-        json={"decision": "approved"},
-    )
-    assert self_approval.status_code == 403
-    assert store.get_requisition(requisition["requisition_id"], "local-development")["status"] == "pending_approval"
-
+    # With a second administrator available, nobody approves their own request.
     store.grant_membership(
         issuer="local",
         subject="independent-approver",
@@ -78,6 +72,13 @@ def test_api(jd_text, resumes, monkeypatch):
         tenant_id=store.organization_id,
         role="admin",
     )
+    self_approval = client.post(
+        f"/requisitions/{requisition['requisition_id']}/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+    )
+    assert self_approval.status_code == 403
+    assert store.get_requisition(requisition["requisition_id"], "local-development")["status"] == "pending_approval"
+
     api_app.dependency_overrides[current_principal] = lambda: Principal(
         "independent-approver", frozenset(), issuer="local"
     )

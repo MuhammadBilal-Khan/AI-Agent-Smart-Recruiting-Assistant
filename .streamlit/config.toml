@@ -1,2 +1,6 @@
 [server]
 maxUploadSize = 10
+
+[theme]
+# app.py styles assume a light page; dark mode made text unreadable.
+base = "light"

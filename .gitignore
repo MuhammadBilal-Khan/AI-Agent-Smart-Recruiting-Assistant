@@ -15,8 +15,11 @@ out/
 .DS_Store
 web/node_modules/
 web/.next/
+web/.next-demo/
 web/.pnpm-store/
 web/.install-temp/
 web/*.tsbuildinfo
 /.pnpm-store/
 /.pytest-phase-*/
+
+backup-private-key.txt

@@ -3,6 +3,7 @@
 For each candidate:
   requirement score = 0.7 * skill coverage + 0.3 * retrieval evidence   (if the requirement names skills)
                     = retrieval evidence                                   (otherwise)
+                    = years shown / years asked, at most 1             (if it only names a length of time)
   total = 0.55 * must + 0.15 * nice + 0.20 * overall semantic fit + 0.10 * experience
 
 Every number traces back to a resume snippet or a named skill, so a recruiter
@@ -23,6 +24,11 @@ W_MUST, W_NICE, W_SEM, W_EXP = 0.55, 0.15, 0.20, 0.10
 STRONG, POSSIBLE = 0.72, 0.55
 ALT_WORDS = re.compile(r"\bor\b|such as|for example|e\.g\.|\blike\b", re.I)
 
+# A requirement that only names a length of time, such as "2+ years of experience".
+YEARS_ONLY = re.compile(
+    r"\s*(?:at least|minimum(?: of)?|over|more than)?\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)['’]?"
+    r"(?:\s+of)?(?:\s+(?:relevant|professional|work|working|industry|prior|previous|similar))*(?:\s+experience)?\s*\.?\s*", re.I)
+
 
 def _calibrate(sim: float, e: Embedder) -> float:
     return float(np.clip((sim - e.lo) / (e.hi - e.lo), 0.0, 1.0))
@@ -34,6 +40,13 @@ def _snippet(text: str, limit: int = 220) -> str:
 
 
 def match_requirement(req: Requirement, cand: Candidate, index: VectorIndex) -> RequirementMatch:
+    if duration := YEARS_ONLY.fullmatch(req.text):
+        # Compare the dates. Similar wording says nothing about how long someone has worked.
+        years = cand.years_experience
+        return RequirementMatch(
+            requirement=req.text, kind=req.kind, score=round(experience_score(years, float(duration.group(1))), 3),
+            skills_found=[], skills_missing=[], similarity=0.0,
+            evidence=f"The dates in the resume add up to about {years:g} years." if years else "")
     hits = index.search(req.text, candidate_id=cand.id, k=1)
     chunk, sim = (hits[0][0].text, hits[0][1]) if hits else ("", 0.0)
     evidence_score = _calibrate(sim, index.embedder)

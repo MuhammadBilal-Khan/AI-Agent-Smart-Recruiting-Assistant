@@ -1,6 +1,6 @@
-import { withAuth } from "@workos-inc/authkit-nextjs";
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
+import { workspaceAccessToken } from "../../../../lib/access-token";
 import { recruitingApiUrl, requireSameOrigin, tenantCookieName } from "../../../../lib/server-api";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +15,7 @@ async function loadOrganizations(accessToken: string): Promise<Response> {
 }
 
 export async function GET() {
-  const { accessToken } = await withAuth();
+  const accessToken = await workspaceAccessToken();
   if (!accessToken) return NextResponse.json({ detail: "Sign in to continue." }, { status: 401 });
 
   let upstream: Response;
@@ -46,7 +46,7 @@ export async function POST(request: NextRequest) {
   if (!requireSameOrigin(request)) {
     return NextResponse.json({ detail: "Cross-origin requests are not allowed." }, { status: 403 });
   }
-  const { accessToken } = await withAuth();
+  const accessToken = await workspaceAccessToken();
   if (!accessToken) return NextResponse.json({ detail: "Sign in to continue." }, { status: 401 });
 
   let body: unknown;

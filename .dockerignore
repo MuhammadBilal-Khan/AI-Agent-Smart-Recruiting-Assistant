@@ -11,3 +11,9 @@ __pycache__
 *.db
 *.py[cod]
 Untitled-1.ipynb
+web
+.env*
+backup-private-key.txt
+recruitrag-v2.db
+.claude
+tests

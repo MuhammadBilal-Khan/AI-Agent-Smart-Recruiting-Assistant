@@ -1,3 +1,4 @@
 import { handleAuth } from "@workos-inc/authkit-nextjs";
 
-export const GET = handleAuth();
+// Without the public address, sign-in behind a proxy would return to an internal one.
+export const GET = handleAuth({ baseURL: process.env.RECRUITRAG_WEB_URL || undefined });

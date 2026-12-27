@@ -42,22 +42,21 @@ export default function ApplicationForm({ tenantId, jobSlug }: ApplicationFormPr
       <h3>{duplicate ? "Application already received" : "Application received"}</h3>
       <p>{duplicate
         ? "This email already has an application for this role. Your existing application remains unchanged."
-        : "Thank you. Your application has been recorded."}</p>
+        : "Thank you. If it’s a match, you’ll be invited to pick an interview time."}</p>
       <p>Reference: <code>{reference}</code></p>
-      <p>This confirmation is shown here; email delivery is not configured.</p>
     </div>;
   }
 
-  return <form className="stack careers-form" method="post" onSubmit={submit}>
+  return <form className="careers-form" method="post" onSubmit={submit}>
     {error && <p className="error" role="alert">{error}</p>}
     <label>Name<input name="name" autoComplete="name" maxLength={200} required/></label>
     <label>Email<input name="email" type="email" autoComplete="email" maxLength={320} required/></label>
     <label>Phone (optional)<input name="phone" type="tel" autoComplete="tel" maxLength={40}/></label>
-    <label>Resume<input name="resume" type="file" accept=".pdf,.docx,.txt,.md" required/></label>
+    <label>Resume (PDF, Word, or text)<input name="resume" type="file" accept=".pdf,.docx,.txt,.md" required/></label>
     <label className="careers-consent">
       <input name="consent" type="checkbox" value="true" required/>
-      <span>By applying, you agree that the hiring organization may use your contact details and resume to assess this application. Do not include sensitive personal information unrelated to the role. This basic notice is not a jurisdiction-specific privacy assessment.</span>
+      <span>By applying, you agree that the hiring organization may use your details and resume to assess you for this role. Software compares your resume with the job’s requirements to help them. Please leave out sensitive personal information.</span>
     </label>
-    <button disabled={busy}>{busy ? "Submitting…" : "Submit application"}</button>
+    <button className="btn primary" disabled={busy}>{busy ? "Submitting…" : "Submit application"}</button>
   </form>;
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
-import { useAuth } from "@workos-inc/authkit-nextjs/components";
+import { useSession } from "../session";
 import Link from "next/link";
 
 type Organization = { tenant_id: string; display_name: string; role: string };
@@ -28,7 +28,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export default function OrganizationSettings() {
-  const { user, loading } = useAuth();
+  const { user, loading } = useSession();
   const [organization, setOrganization] = useState<Organization | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [invitations, setInvitations] = useState<Invitation[]>([]);

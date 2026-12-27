@@ -13,7 +13,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -21,9 +22,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 import stripe
 
+from . import alerts, autopilot, hire
 from .agent import RecruiterAgent
-from .auth import Principal, current_principal, validate_auth_configuration
+from .auth import Principal, current_principal, validate_auth_configuration, validate_public_url
 from .document_processing import extract_document
+from .health import problems
 from .llm import get_llm
 from .models import Requirement
 from .parsing import MAX_TOTAL_UPLOAD_BYTES, MAX_UPLOAD_BYTES, read_bytes
@@ -44,6 +47,7 @@ from .storage import (
 )
 
 MAX_FILES = 50
+MAX_ORGANIZATIONS_PER_PERSON = 5
 MAX_JOB_DESCRIPTION_CHARS = 50_000
 DEFAULT_RETENTION_DAYS = 90
 PUBLIC_APPLICATION_PRIVACY_NOTICE_VERSION = "recruitment-v1"
@@ -124,6 +128,7 @@ class InterviewReschedule(BaseModel):
 class FeedbackCreate(BaseModel):
     ratings: dict[str, int] = Field(min_length=1, max_length=30)
     notes: str = Field(min_length=1, max_length=5000)
+    recommendation: Literal["yes", "no"] | None = None
 
 
 class TaskCreate(BaseModel):
@@ -164,6 +169,43 @@ class ExternalApplicationCreate(BaseModel):
     requisition_id: str = Field(min_length=1, max_length=36)
     name: str = Field(min_length=1, max_length=200)
     email: str = Field(min_length=3, max_length=320)
+
+
+class AutopilotUpdate(BaseModel):
+    enabled: bool
+    advance_score: int = Field(ge=1, le=100)
+    decline_score: int = Field(ge=0, le=99)
+    interviewer: str = Field(default="", max_length=200)
+    timezone: str = Field(default="UTC", max_length=64)
+    weekdays: list[Annotated[int, Field(ge=0, le=6)]] = Field(min_length=1, max_length=7)
+    start_hour: int = Field(ge=0, le=23)
+    end_hour: int = Field(ge=1, le=24)
+    duration_minutes: int = Field(ge=15, le=240)
+    interviewer_email: str = Field(default="", max_length=320)
+    meeting_link: str = Field(default="", max_length=500)
+
+
+class ApplicationDecision(BaseModel):
+    decision: Literal["advance", "decline"]
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class Scorecard(BaseModel):
+    ratings: dict[str, Annotated[int, Field(ge=1, le=5)]] = Field(min_length=1, max_length=20)
+    notes: str = Field(min_length=1, max_length=5000)
+    recommendation: Literal["yes", "no"]
+
+
+class OfferSend(BaseModel):
+    terms: str = Field(min_length=1, max_length=10000)
+
+
+class OfferAnswer(BaseModel):
+    accept: bool
+
+
+class InterviewBooking(BaseModel):
+    starts_at: datetime
 
 
 class ConnectorCreate(BaseModel):
@@ -300,6 +342,7 @@ def _public_tenant_store(request: Request, tenant_id: str) -> RunStore:
 def _production_settings() -> bool:
     environment = os.getenv("RECRUITRAG_ENV", "development").lower()
     validate_auth_configuration()
+    validate_public_url()
     production = environment not in {"development", "test"}
     if production:
         database_url = os.getenv("DATABASE_URL", "")
@@ -333,6 +376,8 @@ def _requirements_data(result: ScreeningResult) -> list[dict[str, Any]]:
 
 def create_app(store: RunStore | None = None) -> FastAPI:
     production = _production_settings()
+    if production:
+        logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
     public_limits = limits_from_environment()
     run_store = store or store_from_environment()
     if not production:
@@ -353,7 +398,16 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         supplied_id = request.headers.get("x-request-id", "").strip()
         request_id = supplied_id if REQUEST_ID_PATTERN.fullmatch(supplied_id) else uuid.uuid4().hex
         started = time.monotonic()
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as error:  # noqa: BLE001 - the last chance to answer and report
+            # Code locations only: the message could quote applicant data.
+            logger.error("unhandled error request_id=%s type=%s\n%s", request_id, type(error).__name__,
+                         alerts.trace(error))
+            alerts.alert("api", alerts.where(error))
+            response = JSONResponse({"detail": "Something went wrong on our side. Try again in a minute."}, status_code=500)
+        # The route's template, because real paths can hold a candidate's private link.
+        route = getattr(request.scope.get("route"), "path", "unmatched")
         elapsed_ms = round((time.monotonic() - started) * 1000, 2)
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -366,7 +420,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             "request request_id=%s method=%s path=%s status=%s duration_ms=%s",
             request_id,
             request.method,
-            request.url.path,
+            route,
             response.status_code,
             elapsed_ms,
         )
@@ -376,8 +430,9 @@ def create_app(store: RunStore | None = None) -> FastAPI:
     async def database_error(request: Request, error: SQLAlchemyError) -> JSONResponse:
         # Only the type is logged: driver messages can include row values.
         original = getattr(error, "orig", None)
-        logger.error("database error method=%s path=%s type=%s cause=%s", request.method, request.url.path,
-                     type(error).__name__, type(original).__name__)
+        logger.error("database error method=%s path=%s type=%s cause=%s", request.method,
+                     getattr(request.scope.get("route"), "path", "unmatched"), type(error).__name__, type(original).__name__)
+        alerts.alert("api", f"database error ({type(original or error).__name__})")
         return JSONResponse({"detail": "The database could not complete the request. Try again."}, status_code=503)
 
     @app.get("/health")
@@ -405,6 +460,14 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             "encryption": "ok" if production else "development",
         }
 
+    @app.get("/status")
+    def service_status(request: Request, response: Response) -> dict[str, Any]:
+        """Public answer for uptime monitors: 200 when all is well, 503 naming the failing part."""
+        response.headers["Cache-Control"] = "no-store"
+        found = problems(request.app.state.store)
+        response.status_code = 503 if found else 200
+        return {"status": "attention" if found else "ok", "problems": found}
+
     @app.get("/organizations")
     def list_organizations(
         request: Request,
@@ -430,8 +493,14 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         principal: Principal = Depends(current_principal),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
+        if principal.email is None:
+            alerts.alert("api", "sign-in tokens have no email claim; add email and email_verified to the WorkOS JWT template")
         if principal.issuer is None or principal.email is None or not principal.email_verified:
             raise HTTPException(403, "A verified email address is required to create an organization.")
+        owned = [item for item in request.app.state.store.organizations_for_identity(
+            issuer=principal.issuer, subject=principal.subject) if item["role"] == "admin"]
+        if len(owned) >= MAX_ORGANIZATIONS_PER_PERSON:
+            raise HTTPException(409, f"You already manage {len(owned)} organizations. Contact support to add another.")
         display_name = body.display_name.strip()
         if len(display_name) < 2:
             raise HTTPException(422, "An organization name must contain at least two characters.")
@@ -917,6 +986,166 @@ def create_app(store: RunStore | None = None) -> FastAPI:
         if result is None:
             raise HTTPException(404, "Requisition not found.")
         return result
+
+    @app.get("/pipeline")
+    def pipeline(request: Request, response: Response,
+                 principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return autopilot.board(_tenant_store(request, principal))
+
+    @app.get("/autopilot/activity")
+    def autopilot_activity(request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        return autopilot.activity(_tenant_store(request, principal))
+
+    @app.get("/requisitions/{requisition_id}/autopilot")
+    def get_autopilot(requisition_id: str, request: Request,
+                      principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        result = autopilot.get_settings(_tenant_store(request, principal), requisition_id)
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.put("/requisitions/{requisition_id}/autopilot")
+    def update_autopilot(requisition_id: str, body: AutopilotUpdate, request: Request,
+                         principal: Principal = Depends(require_tenant_admin)) -> dict[str, Any]:
+        values = {**body.model_dump(), "interviewer": body.interviewer.strip(),
+                  "interviewer_email": body.interviewer_email.strip(), "meeting_link": body.meeting_link.strip(),
+                  "weekdays": sorted(set(body.weekdays))}
+        if body.decline_score >= body.advance_score:
+            raise HTTPException(422, "The advance score must be higher than the decline score.")
+        if (body.end_hour - body.start_hour) * 60 < body.duration_minutes:
+            raise HTTPException(422, "Interview hours must fit at least one interview.")
+        if values["interviewer_email"] and not re.fullmatch(r"[^@\s<>,;:]+@[^@\s<>,;:]+\.[^@\s<>,;:]+", values["interviewer_email"]):
+            raise HTTPException(422, "Enter a valid interviewer email address.")
+        if values["meeting_link"] and not re.fullmatch(r"https://[^\s]+", values["meeting_link"]):
+            raise HTTPException(422, "The meeting link must start with https://.")
+        if body.enabled and not values["interviewer"]:
+            raise HTTPException(422, "Choose an interviewer before turning autopilot on.")
+        try:
+            ZoneInfo(body.timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as error:
+            raise HTTPException(422, "Choose a valid time zone, such as Europe/London.") from error
+        result = autopilot.save_settings(_tenant_store(request, principal), requisition_id, values, principal.subject)
+        if result is None:
+            raise HTTPException(404, "Requisition not found.")
+        return result
+
+    @app.get("/applications/{application_id}/assessment")
+    def get_assessment(application_id: str, request: Request, response: Response,
+                       principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = autopilot.assessment(_tenant_store(request, principal), application_id)
+        if result is None:
+            raise HTTPException(404, "This application has not been assessed.")
+        return result
+
+    @app.post("/applications/{application_id}/assess")
+    def assess_application(application_id: str, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, Any]:
+        tenant_store = _tenant_store(request, principal)
+        try:
+            result = autopilot.assess(tenant_store, application_id)
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(503, "The resume could not be decrypted.") from error
+        if result is None:
+            raise HTTPException(404, "Application not found.")
+        return autopilot.assessment(tenant_store, application_id) or {}
+
+    @app.post("/applications/{application_id}/decision", status_code=204)
+    def decide_application(application_id: str, body: ApplicationDecision, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> Response:
+        tenant_store = _tenant_store(request, principal)
+        try:
+            done = (autopilot.advance(tenant_store, application_id, principal.subject) if body.decision == "advance"
+                    else autopilot.decline(tenant_store, application_id, principal.subject, body.reason))
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if not done:
+            raise HTTPException(404, "Application not found.")
+        return Response(status_code=204)
+
+    @app.post("/applications/{application_id}/offer", status_code=204)
+    def send_offer(application_id: str, body: OfferSend, request: Request,
+                   principal: Principal = Depends(require_tenant_admin)) -> Response:
+        if not body.terms.strip():
+            raise HTTPException(422, "Offer terms cannot be blank.")
+        try:
+            sent = hire.send_offer(_tenant_store(request, principal), application_id, body.terms.strip(), principal.subject)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if not sent:
+            raise HTTPException(404, "Application not found.")
+        return Response(status_code=204)
+
+    @app.get("/public/{tenant_id}/scorecard/{token}")
+    def view_scorecard(tenant_id: str, token: str, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = hire.scorecard_details(_public_tenant_store(request, tenant_id), token)
+        if result is None:
+            raise HTTPException(404, "This scorecard link is not valid or has expired.")
+        return result
+
+    @app.post("/public/{tenant_id}/scorecard/{token}", status_code=204)
+    def submit_scorecard(tenant_id: str, token: str, body: Scorecard, request: Request) -> Response:
+        if not body.notes.strip():
+            raise HTTPException(422, "Add a short note to support your ratings.")
+        try:
+            done = hire.submit_scorecard(_public_tenant_store(request, tenant_id), token, body.ratings,
+                                         body.notes.strip(), body.recommendation)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if not done:
+            raise HTTPException(404, "This scorecard link is not valid or has expired.")
+        return Response(status_code=204)
+
+    @app.get("/public/{tenant_id}/offer/{token}")
+    def view_offer(tenant_id: str, token: str, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = hire.offer_details(_public_tenant_store(request, tenant_id), token)
+        if result is None:
+            raise HTTPException(404, "This offer link is not valid or has expired.")
+        return result
+
+    @app.post("/public/{tenant_id}/offer/{token}")
+    def answer_offer(tenant_id: str, token: str, body: OfferAnswer, request: Request) -> dict[str, str]:
+        try:
+            answer = hire.answer_offer(_public_tenant_store(request, tenant_id), token, body.accept)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if answer is None:
+            raise HTTPException(404, "This offer link is not valid or has expired.")
+        return {"status": answer}
+
+    @app.post("/communications/{communication_id}/send", status_code=202)
+    def send_communication(communication_id: str, request: Request,
+                           principal: Principal = Depends(require_tenant_recruiter)) -> dict[str, str]:
+        if not autopilot.email_configured():
+            raise HTTPException(409, "Email is not connected. Set SMTP_HOST and SMTP_FROM first.")
+        queued = autopilot.queue_email(_tenant_store(request, principal), communication_id, principal.subject)
+        if queued is None:
+            raise HTTPException(404, "Message not found.")
+        if not queued:
+            raise HTTPException(409, "Only draft emails can be sent.")
+        return {"status": "queued"}
+
+    @app.get("/public/{tenant_id}/booking/{token}")
+    def view_booking(tenant_id: str, token: str, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        result = autopilot.booking_details(_public_tenant_store(request, tenant_id), token)
+        if result is None:
+            raise HTTPException(404, "This booking link is not valid or has expired.")
+        return result
+
+    @app.post("/public/{tenant_id}/booking/{token}", status_code=201)
+    def create_booking(tenant_id: str, token: str, body: InterviewBooking, request: Request) -> dict[str, str]:
+        try:
+            booked = autopilot.book(_public_tenant_store(request, tenant_id), token, body.starts_at)
+        except RequisitionConflict as error:
+            raise HTTPException(409, str(error)) from error
+        if booked is None:
+            raise HTTPException(404, "This booking link is not valid or has expired.")
+        return {"booked_at": booked}
 
     @app.get("/requisitions/{requisition_id}/applications")
     def list_applications(
@@ -1505,6 +1734,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(409, str(error)) from error
         if result is None:
             raise HTTPException(404, "Interview not found.")
+        autopilot.announce_change(_tenant_store(request, principal), interview_id, principal.subject, "cancelled")
         return result
 
     @app.post("/interviews/{interview_id}/reschedule")
@@ -1523,6 +1753,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(409, str(error)) from error
         if result is None:
             raise HTTPException(404, "Interview not found.")
+        autopilot.announce_change(_tenant_store(request, principal), interview_id, principal.subject, "moved")
         return result
 
     @app.get("/interviews/{interview_id}/calendar")
@@ -1552,7 +1783,7 @@ def create_app(store: RunStore | None = None) -> FastAPI:
             raise HTTPException(422, "Provide notes and ratings from 1 to 5 for named criteria.")
         try:
             result = _tenant_store(request, principal).record_interview_feedback(
-                interview_id, body.ratings, body.notes.strip(), principal.subject,
+                interview_id, body.ratings, body.notes.strip(), principal.subject, body.recommendation,
             )
         except RequisitionConflict as error:
             raise HTTPException(409, str(error)) from error

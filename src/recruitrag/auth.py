@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -55,6 +56,14 @@ def validate_auth_configuration() -> None:
             raise RuntimeError("DATA_ENCRYPTION_KEY must be a valid Fernet key.") from error
 
 
+def validate_public_url() -> None:
+    """Candidates receive links to this address, so production refuses to start without a real one."""
+    if os.getenv("RECRUITRAG_ENV", "development").lower() in {"development", "test"}:
+        return
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?/?", os.getenv("RECRUITRAG_WEB_URL", "").strip()):
+        raise RuntimeError("RECRUITRAG_WEB_URL must be the public https:// address of the workspace outside development.")
+
+
 @lru_cache(maxsize=4)
 def _jwks_client(url: str) -> PyJWKClient:
     return PyJWKClient(url, cache_keys=True, timeout=5)
@@ -86,10 +95,12 @@ def current_principal(
             signing_key.key,
             algorithms=["RS256", "ES256"],
             audience=audience or None,
-            issuer=issuer,
-            options={"require": ["exp", "iat", "sub"], "verify_aud": bool(audience)},
+            options={"require": ["exp", "iat", "sub", "iss"], "verify_aud": bool(audience)},
             leeway=30,
         )
+        # WorkOS writes its issuer with a trailing slash; the two forms name the same service.
+        if not isinstance(claims["iss"], str) or claims["iss"].rstrip("/") != issuer.rstrip("/"):
+            raise jwt.InvalidIssuerError("Unexpected issuer.")
     except (PyJWTError, PyJWKClientError, OSError, ValueError) as error:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
@@ -101,6 +112,14 @@ def current_principal(
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             "The OIDC token was issued to a different application.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # WorkOS signs agent and widget tokens with the same key; only people may act here.
+    if claims.get("sub_type") is not None or claims.get("sub_profile", "user") != "user":
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "A personal sign-in is required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

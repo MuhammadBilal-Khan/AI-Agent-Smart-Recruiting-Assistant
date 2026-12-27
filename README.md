@@ -51,35 +51,22 @@ Open `http://localhost:3000`. Users can create a workspace (becoming its first a
 
 ## Organization deployment
 
-The Compose setup is a self-hosted reference environment with separate PostgreSQL migration, application, retention, and tenant-provisioning roles. It binds web/API ports to localhost. The legacy Streamlit workspace remains a single-tenant prototype; use the Next.js workspace profile for organization-aware entry and member management.
+Follow [docs/go-live.md](docs/go-live.md) to put RecruitRAG on a server with your own domain. In short:
 
-1. Copy `.env.example` to `.env`.
-2. Copy `.db-secrets.env.example` to `.db-secrets.env`. Set four unique, strong URL-safe passwords; the database owner password is reserved for migrations. The application and retention services get separate, restricted roles.
-3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` for the legacy UI.
-4. Configure the WorkOS AuthKit client ID, cookie password, and registered Next.js callback URI in `.env`. Configure `OIDC_ISSUER_URL`, `OIDC_JWKS_URL`, and `OIDC_CLIENT_ID` in the same file using WorkOS OpenID discovery values. WorkOS JWTs can omit `aud`, in which case leave `OIDC_AUDIENCE` empty; the API validates `client_id` instead. Configure the WorkOS token template to include `email` and `email_verified`. API access is granted through an active database tenant membership, not an IdP role claim. Optional domain/group allowlists are extra login restrictions; they are not the tenant boundary. The legacy Streamlit UI also checks its configured role claim and allowlist.
-5. Generate an application data-encryption key with:
-
-   ```powershell
-   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-   ```
-
-   Store that output in `DATA_ENCRYPTION_KEY` in your secret manager or protected `.env` file. Back it up securely: losing or rotating the key without re-encrypting data makes saved screening records unreadable.
-
-6. Set `RECRUITRAG_ENV=production` and `RECRUITRAG_AUTH_MODE=oidc`, then start the services:
-
-   ```powershell
-   docker compose --env-file .env --env-file .db-secrets.env up --build
-   ```
-
-Migrations run as a one-shot service before the API starts. PostgreSQL row-level security applies to tenant tables and screening/audit data; the runtime role does not own the tables. The retention worker can call only a narrow security-definer cleanup function, and operator provisioning uses two similarly restricted functions. Keep `.env`, `.db-secrets.env`, and `.streamlit/secrets.toml` out of source control. The PostgreSQL init script creates roles only when the data volume is first initialized; for an existing volume, take a backup and provision equivalent roles and grants before upgrading.
-
-The Next.js workspace uses a separate Compose profile. After setting the production WorkOS callback URI and credentials in `.env`, start it with:
-
-```powershell
-docker compose --env-file .env --env-file .db-secrets.env --profile workspace up --build
+```bash
+sh scripts/setup_server.sh app.yourcompany.com   # creates .env and .db-secrets.env with fresh secrets
+# fill in the WorkOS and email settings in .env, then:
+docker compose --env-file .env --env-file .db-secrets.env up --build --detach --wait
+docker compose --env-file .env --env-file .db-secrets.env exec api python -m recruitrag.preflight
 ```
 
-The callback URI must be the public app origin plus `/auth/callback`; do not use the local example URL in a deployed environment.
+The stack contains an HTTPS entrance (Caddy), the workspace, API, worker, retention, encrypted backups, and PostgreSQL. Only the entrance is public. The database has no route to the internet, and the app uses a restricted database user under row-level security.
+
+To try the whole production setup without any accounts, run `bash rehearsal/run.sh`. It uses stand-ins for WorkOS and the mail server, signs up a stranger who hires someone, then destroys the database and restores it from a backup.
+
+`DATA_ENCRYPTION_KEY` protects every saved record. Losing it, or changing it without re-encrypting, makes them unreadable. The database users are created only when the data volume is first created; for an existing volume, back it up and add equivalent users and grants before upgrading.
+
+The original Streamlit prototype is still available with `--profile legacy`. It is single-organization and needs `.streamlit/secrets.toml`, copied from the example.
 
 ### Configuration
 
@@ -105,7 +92,11 @@ The callback URI must be the public app origin plus `/auth/callback`; do not use
 | `OPENAI_API_KEY` | Optional model credential; by itself it does not enable external processing. |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe API credential and webhook signing secret; use test-mode values until billing acceptance checks pass. |
 | `STRIPE_PRICE_<PLAN>` | Stripe recurring price ID for a plan. Configure one environment variable per plan (for example `STRIPE_PRICE_STARTER=price_...`); RecruitRAG does not define or assume pricing. |
-| `RECRUITRAG_WEB_URL` | Workspace origin used for Stripe checkout and billing-portal return URLs; production must use HTTPS. |
+| `RECRUITRAG_DOMAIN` | Compose only: the public domain. Sets the web address, sign-in callback, and HTTPS certificate together. |
+| `RECRUITRAG_WEB_URL` | Public address used in every link sent to candidates, for sign-in, and for Stripe. Must be HTTPS outside development. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD` | Outgoing email, always over STARTTLS. |
+| `ALERT_EMAIL`, `ALERT_WEBHOOK_URL` | Who is told when something breaks. |
+| `BACKUP_PUBLIC_KEY`, `BACKUP_INTERVAL_HOURS`, `BACKUP_KEEP_DAYS`, `BACKUP_REMOTE`, `BACKUP_S3_*` | Encrypted backups and their off-site copy. |
 
 Stripe billing uses subscription Checkout Sessions and the Stripe customer portal. Configure a webhook endpoint at `/billing/stripe/webhook` for checkout completion, subscription lifecycle, and invoice events. Subscription and invoice state is updated only from verified, idempotently processed Stripe webhooks; a redirect from checkout does not activate a subscription.
 
@@ -124,19 +115,29 @@ Production saved runs contain the job description, redacted resume text, criteri
 
 ### Background jobs and integration exchange
 
-Run a worker with a configured `DATABASE_URL` and one or more organization IDs.
+Run a worker with a configured `DATABASE_URL`. It finds every active organization that has work due, so new customers need no setup. Pass `--tenant-id` or set `WORKER_TENANT_IDS` only to dedicate a worker to particular organizations.
 
 ```powershell
-python -m recruitrag.worker --tenant-id <tenant-id>
+python -m recruitrag.worker
 ```
 
-For the Compose worker, set `WORKER_TENANT_IDS` in `.env` to a comma separated list of organization IDs and start the `worker` profile. The list must be updated when organizations are added.
+The Compose worker starts with the other services. Applications are not scored and email is not sent without it.
 
 ```powershell
-docker compose --env-file .env --env-file .db-secrets.env --profile worker up --build
+docker compose --env-file .env --env-file .db-secrets.env up --build
 ```
 
-The worker processes scheduled task reminders, retries failures up to five attempts, and exposes job status through `GET /jobs`. An administrator can requeue a failed job with `POST /jobs/{job_id}/retry`. Reminders currently appear as task state and audit events. Delivery through email or chat remains to be connected.
+The worker scores applications, sends email, writes interview reminders, and processes scheduled task reminders. It retries failures up to five attempts, and exposes job status through `GET /jobs`. An administrator can requeue a failed job with `POST /jobs/{job_id}/retry`.
+
+Email needs `SMTP_HOST` and `SMTP_FROM`, and optionally `SMTP_PORT` (587), `SMTP_USERNAME` and `SMTP_PASSWORD`; the connection always uses STARTTLS. Without them, messages are saved on the candidate and not sent. Set `RECRUITRAG_WEB_URL` to the public address of the web app, because it is used in booking, scorecard, and offer links.
+
+### Try the full hiring flow
+
+```bash
+python scripts/seed_demo.py demo.db
+```
+
+This creates a fictional company with applicants at every stage. Start the API and worker with `DATABASE_URL=sqlite:///./demo.db`, and the web app with `RECRUITRAG_LOCAL_DEMO=true`, which skips sign-in in development on this computer only.
 
 `POST /integrations/applications` imports an application using a provider and external ID. Repeating the same reference returns the existing application. `GET /integrations/applications/export?updated_since=...` returns paginated application changes. These endpoints provide an exchange interface for a connector. Live vendor synchronization remains to be configured and implemented.
 
@@ -144,6 +145,7 @@ The worker processes scheduled task reminders, retries failures up to five attem
 
 - `GET /health` — database connectivity check.
 - `GET /ready` — deployment readiness check; route traffic only after this succeeds.
+- `GET /status` — for uptime monitors; answers 503 and names the failing part when work is late, a backup is missing, or the database is down.
 - `GET /organizations`, `POST /organizations` — list memberships and create a workspace for the verified identity (creator becomes administrator).
 - `GET /organization/members`, `PATCH /organization/members/{membership_id}` — administrator member management; the last active administrator cannot be removed or demoted.
 - `GET /organization/invitations`, `POST /organization/invitations`, `DELETE /organization/invitations/{invitation_id}` — create, inspect, and revoke seven-day, single-use, verified-email invitations.
