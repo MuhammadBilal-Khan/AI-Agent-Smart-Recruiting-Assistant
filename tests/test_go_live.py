@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -12,7 +14,8 @@ from fastapi.testclient import TestClient
 
 from recruitrag import alerts, health, preflight
 from recruitrag.api import MAX_ORGANIZATIONS_PER_PERSON, create_app
-from recruitrag.auth import Principal, current_principal, validate_public_url
+from recruitrag.auth import Principal, current_principal
+from recruitrag.settings import validate_public_url
 from recruitrag.storage import BackgroundJob, RunStore
 from recruitrag.worker import process_one
 
@@ -46,6 +49,11 @@ def test_production_needs_a_public_https_address(monkeypatch, url, valid):
     else:
         with pytest.raises(RuntimeError, match="RECRUITRAG_WEB_URL"):
             validate_public_url()
+
+
+def test_the_worker_does_not_need_the_web_framework():
+    code = "import sys; sys.modules['fastapi'] = None; import recruitrag.worker, recruitrag.retention"
+    subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
 
 
 def test_status_names_late_work_and_missing_backups(store, monkeypatch, tmp_path):

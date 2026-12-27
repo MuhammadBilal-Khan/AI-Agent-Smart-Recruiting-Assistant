@@ -24,7 +24,7 @@ import stripe
 
 from . import alerts, autopilot, hire
 from .agent import RecruiterAgent
-from .auth import Principal, current_principal, validate_auth_configuration, validate_public_url
+from .auth import Principal, current_principal, validate_auth_configuration
 from .document_processing import extract_document
 from .health import problems
 from .llm import get_llm
@@ -34,6 +34,7 @@ from .pipeline import ScreeningResult, screen
 from .privacy import client_address_hash, identity_key_hash, protect_payload, unprotect_payload
 from .rate_limit import WINDOW_SECONDS, client_address, limits_from_environment
 from .report import rows
+from .settings import validate_public_url
 from .skills import TAXONOMY, indexed_skill_mentions
 from .storage import (
     PossibleScreeningMatches,

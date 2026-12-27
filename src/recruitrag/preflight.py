@@ -18,7 +18,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import alerts, health, mailer
-from .auth import validate_auth_configuration, validate_public_url
+from .auth import validate_auth_configuration
+from .settings import validate_public_url
 from .storage import RunStore, store_from_environment
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"

@@ -7,7 +7,7 @@ import time
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import alerts, autopilot, health
-from .auth import validate_public_url
+from .settings import validate_public_url
 from .storage import MAX_ATTEMPTS, store_from_environment
 
 log = logging.getLogger(__name__)
